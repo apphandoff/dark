@@ -2,7 +2,7 @@ use crate::{
     canvas::{Canvas, Text, rect},
     desktop::{self, Area, Dib, check},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::{
     ptr::{null, null_mut},
     sync::{
@@ -34,7 +34,7 @@ struct View {
 #[derive(Default)]
 struct Shared {
     view: Mutex<View>,
-    sprite: Mutex<(i32, Vec<desktop::Pixel>)>,
+
     done: AtomicBool,
     ready: AtomicBool,
     stop: tokio::sync::Notify,
@@ -113,9 +113,6 @@ impl Overlay {
             v.revision += 1;
         })
     }
-    pub fn held(&self, s: &str) {
-        self.update(|v| v.held = s.into())
-    }
     pub fn level(&self, value: f32) {
         let mut v = self.0.state.view.lock().unwrap();
         let value = if value < 0.022 {
@@ -127,9 +124,6 @@ impl Overlay {
             v.level = value;
             let _ = self.0.tx.try_send(());
         }
-    }
-    pub fn tip(&self) -> Option<[i32; 2]> {
-        self.0.state.view.lock().unwrap().point
     }
     pub fn pointer(&self, point: Option<[i32; 2]>, down: bool, hit: bool) {
         self.update(|v| {
@@ -431,13 +425,6 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
                         }
                     }
                 }
-                let pixels = sprite
-                    .pixels()
-                    .chunks_exact(192)
-                    .take(size as usize)
-                    .flat_map(|row| row[..size as usize].iter().copied())
-                    .collect();
-                *shared.sprite.lock().unwrap() = (tip, pixels);
                 pointer.show(p.x - tip, p.y - tip, size, size, &sprite)?;
                 last_sprite = Some(key);
             } else if last_point != Some((p.x, p.y)) {
@@ -540,7 +527,7 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
         });
         fast |= resizing || moving || hearing || animate;
         let capture_panel =
-            reporting && !saved_feedback && crate::config::scoped() && !animate && !resizing;
+            reporting && !saved_feedback && crate::config::tracing() && !animate && !resizing;
         if redraw
             || capture_panel
             || ((last_pose != Some(now_pose) || resizing || width != target || animate)
@@ -581,7 +568,7 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
                 }
             })?;
             panel.show(center - w / 2, work.top, w, h, &surface)?;
-            if reporting && crate::config::scoped() && redraw {
+            if reporting && crate::config::tracing() && redraw {
                 let _ = crate::config::trace(
                     "overlay",
                     &serde_json::json!({"status":"Feedback","position":[center-w/2,work.top],"size":[w,h]}),
@@ -626,142 +613,5 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
         };
         let _ = rx.recv_timeout(Duration::from_millis(delay));
     }
-    Ok(())
-}
-
-pub struct Encoded {
-    pub decision: Vec<u8>,
-    pub video: Option<Vec<u8>>,
-}
-
-impl Overlay {
-    pub fn holds(&self) -> String {
-        self.0.state.view.lock().unwrap().held.clone()
-    }
-    pub fn capture(
-        &self,
-        clean: &desktop::Scene,
-        region: Area,
-        tip: Option<[i32; 2]>,
-        video_budget: Option<usize>,
-    ) -> Result<Encoded> {
-        let a = clean.area;
-        ensure!(
-            self.0.state.ready.load(Relaxed) && desktop::interactive() && a.w > 0 && a.h > 0,
-            "No visible desktop"
-        );
-        crate::config::check_scope()?;
-        let mut native = Dib::new(a.w, a.h)?;
-        native.pixels().copy_from_slice(&clean.pixels);
-        if let Some([x, y]) = tip
-            && self.tip().is_some()
-        {
-            let sprite = self.0.state.sprite.lock().unwrap();
-            let side = sprite.0 * 9;
-            let pixels = native.pixels();
-            for (i, src) in sprite.1.iter().enumerate() {
-                let u = x - sprite.0 + i as i32 % side;
-                let v = y - sprite.0 + i as i32 / side;
-                if a.contains(u, v) {
-                    let dst = &mut pixels[((v - a.y) * a.w + u - a.x) as usize];
-                    for c in 0..3 {
-                        dst[c] = src[c]
-                            .saturating_add((dst[c] as u16 * (255 - src[3] as u16) / 255) as u8);
-                    }
-                }
-            }
-        }
-        Self::encode(&native, a, region, video_budget)
-    }
-    fn encode(native: &Dib, a: Area, region: Area, video_budget: Option<usize>) -> Result<Encoded> {
-        let mut limit = region.w.max(region.h);
-        if region == a {
-            limit = limit.min(1280);
-        }
-        let mut decision = None;
-        let mut quality = if region != a { 91 } else { 79 };
-        loop {
-            let scale = (limit as f64 / f64::from(region.w.max(region.h))).min(1.);
-            let w = ((region.w as f64 * scale).round() as i32).max(1);
-            let h = ((region.h as f64 * scale).round() as i32).max(1);
-            let mut dib = Dib::new(w, h)?;
-            unsafe {
-                check(SetStretchBltMode(dib.dc, HALFTONE), "Screen scaling")?;
-                SetBrushOrgEx(dib.dc, 0, 0, null_mut());
-                check(
-                    StretchBlt(
-                        dib.dc,
-                        0,
-                        0,
-                        w,
-                        h,
-                        native.dc,
-                        region.x - a.x,
-                        region.y - a.y,
-                        region.w,
-                        region.h,
-                        SRCCOPY,
-                    ),
-                    "Scale desktop",
-                )?;
-                check(GdiFlush(), "Screen flush")?;
-            }
-            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-            for &[b, g, r, _] in dib.pixels().iter() {
-                rgb.extend_from_slice(&[r, g, b]);
-            }
-            let mut jpeg = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality).encode(
-                &rgb,
-                w as _,
-                h as _,
-                image::ExtendedColorType::Rgb8,
-            )?;
-            let Some(budget) = video_budget.filter(|b| jpeg.len() > *b && limit > 360) else {
-                return Ok(match decision {
-                    Some(full) => Encoded {
-                        decision: full,
-                        video: Some(jpeg),
-                    },
-                    None => Encoded {
-                        decision: jpeg,
-                        video: None,
-                    },
-                });
-            };
-            limit = ((limit as f64 * (budget as f64 / jpeg.len() as f64).sqrt()) as i32)
-                .min(limit * 4 / 5)
-                .max(360);
-            decision.get_or_insert(jpeg);
-            quality = if region != a { 76 } else { 61 };
-        }
-    }
-}
-
-#[test]
-fn video_pressure_preserves_decision_pixels() -> Result<()> {
-    let area = Area {
-        x: 0,
-        y: 0,
-        w: 960,
-        h: 540,
-    };
-    let mut native = Dib::new(area.w, area.h)?;
-    for (i, px) in native.pixels().iter_mut().enumerate() {
-        *px = [i as u8, (i / 19) as u8, (i / 71) as u8, 255];
-    }
-    let direct = Overlay::encode(&native, area, area, None)?;
-    let periodic = Overlay::encode(&native, area, area, Some(32000))?;
-    let video = periodic.video.unwrap();
-    let image = image::load_from_memory(&direct.decision)?;
-    assert_eq!((image.width(), image.height()), (960, 540));
-    assert!(direct.video.is_none());
-    assert!(video.len() < direct.decision.len());
-    assert!(direct.decision == periodic.decision);
-    eprintln!(
-        "decision_bytes={} video_bytes={}",
-        direct.decision.len(),
-        video.len()
-    );
     Ok(())
 }

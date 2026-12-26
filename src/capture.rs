@@ -9,12 +9,11 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::{HMODULE, POINT},
+        Foundation::HMODULE,
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
             Dxgi::{Common::*, IDXGIDevice},
-            Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
         },
         System::{
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
@@ -70,21 +69,15 @@ impl Drop for Stream {
 }
 
 impl Stream {
-    pub fn open(area: Area) -> Result<Self> {
+    pub fn open(owner: crate::desktop::Owner, area: Area) -> Result<Self> {
         unsafe {
             let apartment = Apartment::enter()?;
             let mut frequency = 0;
             QueryPerformanceFrequency(&mut frequency)?;
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            let item: GraphicsCaptureItem = if let Some(owner) = crate::config::window() {
-                crate::config::check_scope()?;
-                interop.CreateForWindow(windows::Win32::Foundation::HWND(owner.hwnd as _))?
-            } else {
-                interop.CreateForMonitor(MonitorFromPoint(
-                    POINT::default(),
-                    MONITOR_DEFAULTTOPRIMARY,
-                ))?
-            };
+            crate::config::check_scope()?;
+            let item: GraphicsCaptureItem =
+                interop.CreateForWindow(windows::Win32::Foundation::HWND(owner.hwnd as _))?;
             let size = item.Size()?;
             ensure!(
                 size.Width == area.w && size.Height == area.h,

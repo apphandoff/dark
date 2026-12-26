@@ -19,9 +19,6 @@ pub struct Fault {
     reason: String,
 }
 impl Fault {
-    pub fn maintenance() -> Self {
-        Self::remote(1012, "server maintenance (GoAway)")
-    }
     fn remote(code: u16, reason: &str) -> Self {
         let l = reason.to_lowercase();
         let has = |terms: &[&str]| terms.iter().any(|s| l.contains(s));
@@ -158,15 +155,6 @@ impl Writer {
             Ok(Err(e)) => Err(e).context("WebSocket send"),
             Err(_) => Ok(false),
         }
-    }
-    pub async fn ping(&mut self) -> Result<()> {
-        timeout(
-            Duration::from_millis(150),
-            self.0.send(Message::Ping(Default::default())),
-        )
-        .await
-        .context("WebSocket ping timeout")?
-        .context("WebSocket ping")
     }
     pub async fn send(&mut self, msg: Value) -> Result<()> {
         timeout(
