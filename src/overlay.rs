@@ -95,6 +95,7 @@ impl Overlay {
         self.0.state.stop.notified().await;
     }
     pub fn status(&self, s: &'static str) {
+        let _ = crate::config::trace("phase", &serde_json::json!(s));
         self.update(|v| v.status = s)
     }
     pub fn acting(&self, a: bool) {
@@ -455,7 +456,7 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
         let reporting = v
             .feedback
             .is_some_and(|at| at.elapsed() < Duration::from_millis(1450))
-            && matches!(v.status, "Listening" | "Waiting");
+            && !v.acting;
         let next = if reporting {
             if v.held.is_empty() {
                 "Feedback".into()

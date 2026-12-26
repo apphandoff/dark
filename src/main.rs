@@ -77,12 +77,13 @@ async fn start() -> Result<()> {
         return Ok(());
     }
     let key = config::keys(&config::root()?)?.remove(0);
-    let mut actor = model::Model::new(key.clone());
+    let mut actor = model::Model::new(key.clone(), ui.clone());
     if let Some(goal) = text {
         ensure!(
             !goal.trim().is_empty() && goal.len() < 500 && !goal.contains(['\r', '\n']),
             "Invalid prompt"
         );
+        ui.status("Reading window");
         let permit = cancel.begin().context("Stopped")?;
         let (owner, area) = pinned.context("Trial requires target")?;
         let mut target = open(owner, area).await?;
