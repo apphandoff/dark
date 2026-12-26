@@ -79,6 +79,33 @@ impl View {
     }
 }
 
+pub fn expand(lines: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    for step in lines {
+        if step["op"] == "series" {
+            let values = step["values"].as_array().context("Missing series values")?;
+            let key = step["key"]
+                .as_str()
+                .context("Specify the key after each value")?;
+            let id = step["id"]
+                .as_u64()
+                .context("Series requires an editable control")?;
+            ensure!(
+                !values.is_empty() && values.len() <= 24 && !key.is_empty(),
+                "Invalid series"
+            );
+            for value in values {
+                ensure!(value.is_string(), "Literal values required");
+                out.push(serde_json::json!({"op":"type","id":id,"text":value}));
+                out.push(serde_json::json!({"op":"press","key":key}));
+            }
+        } else {
+            out.push(step.clone())
+        }
+        ensure!(out.len() <= 48, "Oversized batch");
+    }
+    Ok(out)
+}
 impl Action {
     pub fn parse(s: &str, w: i32, h: i32) -> Result<Self> {
         let a: Self = serde_json::from_str(s)?;
@@ -142,4 +169,14 @@ mod tests {
 #[test]
 fn malformed_key_escapes_do_not_reach_text_fields() {
     assert!(Action::parse(r"type 1 - insert-at-focus hello\x0d", 960, 840).is_err());
+}
+
+#[test]
+fn repeated_entry_is_one_decision_with_independent_delta_checks() {
+    let batch = serde_json::json!([{"op":"series","id":7,"values":["w","x","y","z","aa","bb","cc","dd"],"key":"Enter"}]);
+    let out = expand(batch.as_array().unwrap()).unwrap();
+    assert_eq!(out.len(), 16);
+    assert_eq!(out[0], serde_json::json!({"op":"type","id":7,"text":"w"}));
+    assert_eq!(out[15], serde_json::json!({"op":"press","key":"Enter"}));
+    assert!(expand(&[serde_json::json!({"op":"series","id":7,"values":["w","x"]})]).is_err());
 }

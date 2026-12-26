@@ -79,9 +79,11 @@ async fn start() -> Result<()> {
             !goal.trim().is_empty() && goal.len() < 500 && !goal.contains(['\r', '\n']),
             "Invalid prompt"
         );
-        return job::run(goal, &mut target, &mut actor, &cancel)
+        let result = job::run(goal, &mut target, &mut actor, &cancel)
             .await
             .map(|s| ui.line(&s));
+        actor.finish_accounting().await?;
+        return result;
     }
     let (tx, mut instructions) = tokio::sync::mpsc::channel(1);
     let mic = ui.clone();

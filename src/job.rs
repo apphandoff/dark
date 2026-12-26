@@ -117,17 +117,22 @@ pub async fn run(
     let mut claims = 0;
     let (w, h) = (target.area.w, target.area.h);
     let mut issued = HashSet::new();
+    let mut final_batch = false;
     for ticket in 1..=64 {
         ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
         let image = visual || current.canvas;
         let context = job.request(ticket, &current, w, h, image);
-        let jpeg = if image {
-            Some(target.image().await?)
+        let reply = if std::mem::take(&mut final_batch) {
+            json!({"audit":true})
         } else {
-            None
+            let jpeg = if image {
+                Some(target.image().await?)
+            } else {
+                None
+            };
+            config::trace("observation", &context)?;
+            model.ask(context, jpeg, false).await?
         };
-        config::trace("observation", &context)?;
-        let reply = model.ask(context, jpeg, false).await?;
         ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
         if let Some(s) = reply["feedback"].as_str().filter(|v| !v.is_empty()) {
             config::log("model-feedback", s);
@@ -140,7 +145,9 @@ pub async fn run(
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if lines.is_empty() && reply["done"] == true {
+        let expanded = crate::surface::expand(lines)?;
+        let lines = expanded.as_slice();
+        if lines.is_empty() && (reply["done"] == true || reply["audit"] == true) {
             claims += 1;
             let final_state = target.read().await?;
             let mut check = json!({"goal":job.goal});
@@ -195,6 +202,7 @@ pub async fn run(
         }
         let allowed: HashSet<_> = current.nodes.keys().copied().collect();
         visual = false;
+        let initial_count = job.changes;
         for line in lines {
             let encoded = line.to_string();
             let line = encoded.as_str();
@@ -230,6 +238,7 @@ pub async fn run(
                 }
             }
         }
+        final_batch = reply["done"] == true && job.changes - initial_count == lines.len() as u32;
     }
     bail!("Decision limit reached")
 }
