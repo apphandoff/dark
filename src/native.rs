@@ -1,5 +1,5 @@
 use crate::{control::MARK, desktop, hid::Device};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{cell::Cell, time::Instant};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
@@ -57,10 +57,10 @@ fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
 fn virtual_key(s: &str) -> Result<u16> {
     let s = s.trim().replace(' ', "").to_ascii_uppercase();
     let v = match s.as_str() {
-        "CTRL" | "CONTROL" => VK_CONTROL,
-        "SHIFT" => VK_SHIFT,
-        "ALT" => VK_MENU,
-        "WINDOWS" | "WIN" => VK_LWIN,
+        "CTRL" | "CONTROL" | "CTRL_L" | "CTRL_R" | "CONTROL_L" | "CONTROL_R" => if s.ends_with("_R") { VK_RCONTROL } else { VK_LCONTROL },
+        "SHIFT" | "SHIFT_L" | "SHIFT_R" => if s.ends_with("_R") { VK_RSHIFT } else { VK_LSHIFT },
+        "ALT" | "ALT_L" | "ALT_R" => if s.ends_with("_R") { VK_RMENU } else { VK_LMENU },
+        "WINDOWS" | "WIN" | "SUPER_L" | "SUPER_R" | "META_L" | "META_R" => if s.ends_with("_R") { VK_RWIN } else { VK_LWIN },
         "ENTER" | "RETURN" => VK_RETURN,
         "TAB" => VK_TAB,
         "BACK" | "BACKSPACE" => VK_BACK,
@@ -162,7 +162,7 @@ pub struct Input {
     pub parked: Option<[i32; 2]>,
     hid_mouse: bool,
     point: Option<[i32; 2]>,
-    target: Option<desktop::Owner>,
+    target: Option<isize>,
 }
 
 impl Input {
@@ -200,66 +200,41 @@ impl Input {
         let [x, y] = point;
         let release = matches!(msg, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP);
         let mut p = POINT { x, y };
-        let root = crate::config::window().ok_or_else(|| anyhow::anyhow!("No scoped window"))?;
         unsafe {
-            let under = if release {
-                std::ptr::null_mut()
-            } else {
-                crate::config::check_scope()?;
-                ensure!(
-                    crate::config::area().contains(x, y),
-                    "Point outside trial window"
-                );
-                let hit = WindowFromPoint(p);
-                ensure!(
-                    GetAncestor(hit, GA_ROOT) as isize == root.hwnd,
-                    "Point covered by a foreign window"
-                );
-                hit
+            let under = if release { std::ptr::null_mut() } else {
+                if crate::config::scoped() {
+                    crate::config::check_scope()?;
+                    ensure!(crate::config::area().contains(x, y), "Point outside trial window");
+                }
+                WindowFromPoint(p)
             };
-            let hit = if let Some(target) = self.target {
-                ensure!(
-                    desktop::Owner::of(target.hwnd) == Some(target),
-                    "Mouse target closed"
-                );
-                target.hwnd as _
-            } else {
-                under
-            };
-            ensure!(
-                !hit.is_null()
-                    && GetAncestor(hit, GA_ROOT) as isize == root.hwnd
-                    && desktop::Owner::of(root.hwnd) == Some(root),
-                "Outside input window"
-            );
-            let target = desktop::Owner::of(hit as isize)
-                .ok_or_else(|| anyhow::anyhow!("Missing input window"))?;
-            if wheel == 0 {
-                desktop::check(ScreenToClient(hit, &mut p), "Mouse coordinates")?;
-            }
+            let hit = self.target.map_or(under, |target| {
+                let target = target as _;
+                if desktop::Owner::of(target as isize).is_some() { target } else { std::ptr::null_mut() }
+            });
+            ensure!(!hit.is_null(), "No target window under point");
+            let root = desktop::Owner::of(GetAncestor(hit, GA_ROOT) as isize).context("Missing input window")?;
+            if let Some(scoped) = crate::config::window() { ensure!(root == scoped, "Point covered by a foreign window"); }
+            if wheel == 0 { desktop::check(ScreenToClient(hit, &mut p), "Mouse coordinates")?; }
             let flags = (buttons as usize & 3)
                 | ((buttons as usize & 4) << 2)
-                | (usize::from(self.keys.contains(&VK_SHIFT)) << 2)
-                | (usize::from(self.keys.contains(&VK_CONTROL)) << 3);
+                | (usize::from(self.keys.iter().any(|k| matches!(*k, VK_SHIFT | VK_LSHIFT | VK_RSHIFT))) << 2)
+                | (usize::from(self.keys.iter().any(|k| matches!(*k, VK_CONTROL | VK_LCONTROL | VK_RCONTROL))) << 3);
             let wp = flags | (((wheel as i16 * 120) as u16 as usize) << 16);
             let lp = (p.x as u16 as isize) | ((p.y as u16 as isize) << 16);
             desktop::check(PostMessageW(hit, msg, wp, lp), "Window mouse input")?;
+            crate::config::set_keyboard_target(hit as isize)?;
             sent(msg);
             crate::config::posted(msg, point, buttons);
-            if buttons & !self.buttons != 0 {
-                *crate::control::LAST_DOWN.lock().unwrap() =
-                    Some((std::time::Instant::now(), point));
-            }
+            if buttons & !self.buttons != 0 { *crate::control::LAST_DOWN.lock().unwrap() = Some((std::time::Instant::now(), point)); }
             self.point = Some(point);
-            self.target = (buttons != 0).then_some(target);
+            self.target = (buttons != 0).then_some(hit as isize);
             self.buttons = buttons;
             Ok(())
         }
     }
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
-        if crate::config::scoped() {
-            return self.window_mouse([x, y], WM_MOUSEMOVE, self.buttons, 0);
-        }
+        if let Ok(()) = self.window_mouse([x, y], WM_MOUSEMOVE, self.buttons, 0) { return Ok(()); }
         let area = desktop::virtual_screen();
         let (u, v) = area.absolute(x, y)?;
         if self.hid_mouse
@@ -293,20 +268,17 @@ impl Input {
         if held == press {
             return Ok(());
         }
-        if crate::config::scoped() {
-            let point = self
-                .point
-                .ok_or_else(|| anyhow::anyhow!("No aimed position"))?;
-            let msg = match (bit, press) {
-                (1, true) => WM_LBUTTONDOWN,
-                (1, false) => WM_LBUTTONUP,
-                (2, true) => WM_RBUTTONDOWN,
-                (2, false) => WM_RBUTTONUP,
-                (_, true) => WM_MBUTTONDOWN,
-                (_, false) => WM_MBUTTONUP,
-            };
-            return self.window_mouse(point, msg, self.buttons ^ bit, 0);
-        }
+        let point = self.point.ok_or_else(|| anyhow::anyhow!("No aimed position"))?;
+        let msg = match (bit, press) {
+            (1, true) => WM_LBUTTONDOWN,
+            (1, false) => WM_LBUTTONUP,
+            (2, true) => WM_RBUTTONDOWN,
+            (2, false) => WM_RBUTTONUP,
+            (_, true) => WM_MBUTTONDOWN,
+            (_, false) => WM_MBUTTONUP,
+        };
+        if let Ok(()) = self.window_mouse(point, msg, self.buttons ^ bit, 0) { return Ok(()); }
+        if crate::config::scoped() { bail!("Window input unavailable") }
         if press {
             let vk = match bit {
                 1 => VK_LBUTTON,
@@ -331,21 +303,9 @@ impl Input {
         Ok(())
     }
     pub fn scroll(&mut self, steps: i8, horizontal: bool) -> Result<()> {
-        if crate::config::scoped() {
-            let point = self
-                .point
-                .ok_or_else(|| anyhow::anyhow!("No scroll position"))?;
-            return self.window_mouse(
-                point,
-                if horizontal {
-                    WM_MOUSEHWHEEL
-                } else {
-                    WM_MOUSEWHEEL
-                },
-                self.buttons,
-                steps,
-            );
-        }
+        let point = self.point.ok_or_else(|| anyhow::anyhow!("No scroll position"))?;
+        if let Ok(()) = self.window_mouse(point, if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL }, self.buttons, steps) { return Ok(()); }
+        if crate::config::scoped() { bail!("Window input unavailable") }
         if !horizontal
             && self.hid_mouse
             && let Some(device) = &mut self.hid
@@ -372,6 +332,7 @@ impl Input {
         }
         let mut next = self.keys.clone();
         if down {
+            crate::config::prepare_keyboard()?;
             crate::config::check_keyboard()?;
             if crate::config::scoped() {
                 ensure!(
@@ -420,6 +381,7 @@ impl Input {
         self.chord(&parse_keys(names)?, mode)
     }
     pub fn type_char(&mut self, c: char, layout: HKL) -> Result<()> {
+        crate::config::prepare_keyboard()?;
         crate::config::check_keyboard()?;
         if matches!(c, '\r' | '\n' | '\t') {
             return self.chord(&[if c == '\t' { VK_TAB } else { VK_RETURN }], "press");

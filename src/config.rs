@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
+    sync::{Mutex, OnceLock},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
@@ -71,6 +72,7 @@ pub fn keys(dir: &Path) -> Result<Vec<Key>> {
 static SECRETS: std::sync::OnceLock<Vec<Key>> = std::sync::OnceLock::new();
 
 use crate::desktop::{Area, Owner};
+use windows_sys::Win32::{Foundation::HWND, System::Threading::{AttachThreadInput, GetCurrentThreadId}, UI::{Input::KeyboardAndMouse::{SetActiveWindow, SetFocus}, WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow}}};
 static TRACE: std::sync::OnceLock<(PathBuf, Owner, Area)> = std::sync::OnceLock::new();
 static TRACE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static EVENTS: std::sync::OnceLock<std::sync::Mutex<(BufWriter<fs::File>, usize)>> =
@@ -119,13 +121,7 @@ pub fn check_scope() -> Result<()> {
 }
 
 pub fn check_keyboard() -> Result<()> {
-    check_scope()?;
-    if let Some(owner) = window() {
-        ensure!(
-            Owner::foreground() == Some(owner),
-            "Keyboard focus belongs to another window"
-        );
-    }
+    let _ = prepare_keyboard()?;
     Ok(())
 }
 
@@ -135,8 +131,48 @@ pub fn area() -> Area {
         .map_or_else(crate::desktop::virtual_screen, |(_, _, a)| *a)
 }
 
+static KEYBOARD_TARGET: OnceLock<Mutex<Option<(Owner, isize)>>> = OnceLock::new();
+
+pub fn begin_batch(owner: Option<Owner>) {
+    let state = KEYBOARD_TARGET.get_or_init(|| Mutex::new(None));
+    *state.lock().unwrap() = owner.map(|root| (root, root.hwnd));
+}
+
+pub fn set_keyboard_target(hwnd: isize) -> Result<()> {
+    let root = Owner::of(hwnd).context("Keyboard target unavailable")?;
+    if let Some(scoped) = window() {
+        ensure!(root == scoped, "Keyboard target left the scoped window");
+    }
+    *KEYBOARD_TARGET.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((root, hwnd));
+    Ok(())
+}
+
 pub fn window() -> Option<Owner> {
     TRACE.get().map(|(_, owner, _)| *owner)
+}
+
+pub fn prepare_keyboard() -> Result<Owner> {
+    check_scope()?;
+    let state = KEYBOARD_TARGET.get_or_init(|| Mutex::new(None));
+    let (root, target) = state.lock().unwrap().as_ref().copied()
+        .or_else(|| window().map(|owner| (owner, owner.hwnd)))
+        .or_else(|| Owner::foreground().map(|owner| (owner, owner.hwnd)))
+        .context("No keyboard target")?;
+    ensure!(Owner::of(root.hwnd) == Some(root), "Keyboard target closed");
+    ensure!(unsafe { IsWindow(target as HWND) } != 0, "Keyboard target closed");
+    if let Some(scoped) = window() { ensure!(root == scoped, "Keyboard target left the scoped window"); }
+    let current = unsafe { GetForegroundWindow() } as isize;
+    if current != root.hwnd {
+        let from = unsafe { GetWindowThreadProcessId(current as HWND, std::ptr::null_mut()) };
+        let to = unsafe { GetWindowThreadProcessId(root.hwnd as HWND, std::ptr::null_mut()) };
+        let attached = from != 0 && to != 0 && from != to && unsafe { AttachThreadInput(GetCurrentThreadId(), to, 1) } != 0;
+        let focused = unsafe { SetForegroundWindow(root.hwnd as HWND) } != 0;
+        if attached { unsafe { AttachThreadInput(GetCurrentThreadId(), to, 0); } }
+        ensure!(focused, "Keyboard focus denied");
+    }
+    unsafe { SetActiveWindow(root.hwnd as HWND); SetFocus(target as HWND); }
+    ensure!(Owner::foreground() == Some(root), "Keyboard focus belongs to another window");
+    Ok(root)
 }
 
 pub fn still(name: &str, scene: &crate::desktop::Scene) -> Result<()> {
