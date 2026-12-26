@@ -198,11 +198,9 @@ async function onceWithChecks(child){
   return exit
 }
 function score(){
-  const csv=fs.readFileSync(file('cursor.csv'),'utf8').trim().split(/\r?\n/).slice(1).map(line=>line.split(',').map(Number))
-  if(!csv.length)throw Error('No cursor evidence')
-  const [_,x,y]=csv[0]
-  const maxDelta=csv.reduce((max,[ms,u,v])=>Math.max(max,Math.hypot(u-x,v-y)),0)
-  const result={agentCode,cursorSamples:csv.length,maxDelta,foreground:csv.every(row=>row[3]===1),durationMs:csv.at(-1)[0]}
+  const raw=fs.existsSync(file('cursor.csv'))?fs.readFileSync(file('cursor.csv'),'utf8'):''
+  const result=require('./cursor.cjs').measurement(raw,agentCode,fatal)
+  const {maxDelta}=result
   if(mode!=='profile'){
     const usagePath=file('live/usage.jsonl')
     const rows=fs.existsSync(usagePath)?fs.readFileSync(usagePath,'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse):[]
@@ -211,7 +209,7 @@ function score(){
     result.actor=rows.filter(r=>r.kind==='actor').reduce((sum,r)=>sum+total(r),0)
     result.images=rows.reduce((sum,r)=>sum+r.images,0)
     result.verifierUsage=rows.some(r=>r.kind==='verify')
-    if(mode==='canvas'){
+    if(!result.error&&mode==='canvas'){
       const grade=spawnSync('python',[path.join(__dirname,'rubric.py'),dir],{stdio:'inherit',windowsHide:true})
       const visual=JSON.parse(fs.readFileSync(file('visual.json'),'utf8'))
       result.exactLabels=Object.keys(visual.nodes).filter(k=>visual.nodes[k].length===1)
@@ -219,7 +217,7 @@ function score(){
       result.correct=grade.status===0 && visual.correct
       result.eligible=result.agentCode===0&&result.foreground&&maxDelta===0&&result.correct&&result.actor>0&&result.images>0&&result.verifierUsage
     }
-    if(mode==='todo'){
+    if(!result.error&&mode==='todo'){
       const read=JSON.parse(fs.readFileSync(file('readback.json'),'utf8'))
       const required=2*names.length+complete.length
       Object.assign(result,{correct:read.correct,transitions:read.transitions,repeats:read.repeats,actorAverage:result.actor/required,average:result.uncached/required})
@@ -230,7 +228,7 @@ function score(){
   console.log(JSON.stringify(result))
   if(result.eligible===false||result.agentCode!==0||!result.foreground)process.exitCode=1
 }
-run().catch(e=>{console.error(e.message);process.exitCode=1}).finally(async()=>{
+run().catch(e=>{fatal=e.message;console.error(fatal);process.exitCode=1}).finally(async()=>{
   clearInterval(poll)
   if(agent&&agent.exitCode===null)agent.kill()
   link?.ws.terminate()

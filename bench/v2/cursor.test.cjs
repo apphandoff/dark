@@ -1,0 +1,12 @@
+const assert=require('node:assert/strict')
+const {measurement}=require('./cursor.cjs')
+const rows='ms,x,y,foreground\n0,20,20,1\n1909,23,24,1\n3310,23,24,0\n'
+const loss=measurement(rows,0,'Observer lost foreground')
+assert.equal(loss.eligible,false)
+assert.equal(loss.error,'Observer lost foreground')
+assert.equal(loss.maxDelta,5)
+assert.equal(loss.durationMs,3310)
+assert.equal(loss.foreground,false)
+assert.equal(measurement(rows,0).eligible,false)
+assert.equal(measurement('',0).eligible,false)
+assert.equal(measurement('ms,x,y,foreground\n0,0,0,1\n10,0,0,1',0).eligible,undefined)
