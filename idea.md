@@ -1,5 +1,9 @@
 # Decisions driven by live failures
 
+## P-038 · Bound the write by the oldest audio waiting for it
+
+Keep a single WebSocket writer and replace the unconditional 180 ms result cutoff with a 700 ms ceiling shortened by the capture time of the oldest waiting audio chunk. Raising every timeout would strand corrections, so hold that chunk at the head of the queue and reserve 90 ms of its 360 ms budget for audio upload. A silent result can no longer expire on a nonexistent audio deadline, and an interrupted write ends the connection without retransmission.
+
 ## P-035 · Wake the drag on the next observation
 
 Keep the timestamped trail and the existing Windows capture notification. If the grip cannot authorize movement, wait for that notification or the existing cancellation and expiry boundaries, then check ownership and pixels again. This removes the fixed 3 ms polling sleep after a frame arrives and leaves the actual object and release checks in charge.

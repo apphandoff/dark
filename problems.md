@@ -1,5 +1,13 @@
 # Failure ledger
 
+## P-038 · The chapter arrived but its result upload was cut off
+
+[Window 2 web](results/basic-benchmark-1/window2-web/live/events.jsonl) used 6075 + 6139 + 6749 + 6357 + 6771 = 32091 prompt tokens. The last scroll took 365 µs. Hand completion to receipt preparation took 223 ms by the runtime clock. Frame 11 contained 80771 JPEG bytes. The [disconnect](results/basic-benchmark-1/window2-web/runtime.log) said “Result view exceeded speech budget” with zero microphone packets. The writer charged preparation, tool acknowledgment and image upload to one unconditional 180 ms speech timer. The exact blocked duration was unrecorded. One failure on this run.
+
+Require a delayed full result to survive past 180 ms without queued speech, the oldest queued audio timestamp to bound a congested write, no retries of partial writes, and a live web confirmation from the loaded chapter. Local socket tests cannot close the live gate.
+
+An in-memory WebSocket pair with a 1024-byte buffer carried a synthetic 80771-byte image payload through the result envelope. The reader received the exact message in 13832 µs normally and 253563 µs with a 240 ms read delay. With two simulated audio chunks queued during that delay it took 248115 µs, and the oldest chunk was 126779 µs old when dequeued first. A separate stalled write with a 200 ms old chunk stopped after 76510 µs with an explicit speech gap. No microphone, remote server, driver input or screen was involved. This measures local scheduling only.
+
 ## P-003 and P-035 · Awaiting scoped verification
 
 The release after window2 requests a single ordered batch up to the first unknown visual choice and a short final display. A rejected batch can use a newer observation from the same window captured within the last 100 ms. Real contact keeps the post-input evidence requirement. The drag now waits on the existing capture notification when it needs evidence. A simulated 36-waypoint trail with 20 ms lag and 16 ms repaint spacing authorized all intermediate positions and rejected a stale release. This tests the gate only. No desktop run has verified the new batching or motion behavior yet.

@@ -187,11 +187,57 @@ fn compact_receipt(data: &mut Value) {
         data["foregroundNormalizedLTRB"] = screen["foregroundNormalizedLTRB"].clone();
     }
 }
+const AUDIO_AGE: Duration = Duration::from_millis(360);
+const AUDIO_RESERVE: Duration = Duration::from_millis(90);
+const VIEW_WRITE: Duration = Duration::from_millis(700);
+type Pcm = (Instant, Vec<u8>);
+
+struct AudioQueue {
+    rx: mpsc::Receiver<Pcm>,
+    head: Option<Pcm>,
+}
+impl AudioQueue {
+    async fn next(&mut self) -> Option<Pcm> {
+        if self.head.is_some() {
+            return self.head.take();
+        }
+        self.rx.recv().await
+    }
+
+    async fn speech_deadline(&mut self) {
+        if self.head.is_none() {
+            self.head = self.rx.recv().await;
+        }
+        match &self.head {
+            Some((at, _)) => tokio::time::sleep_until(*at + AUDIO_AGE - AUDIO_RESERVE).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn visual(
+        &mut self,
+        started: Instant,
+        write: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let result = tokio::select! {
+            biased;
+            _ = self.speech_deadline() => bail!("Speech gap during visual upload after {} ms", started.elapsed().as_millis()),
+            _ = tokio::time::sleep_until(started + VIEW_WRITE) => Err(anyhow::anyhow!("Visual upload stalled after {} ms", started.elapsed().as_millis())),
+            result = write => result,
+        };
+        if self.head.is_some() {
+            result.context("Speech gap after interrupted visual upload")
+        } else {
+            result
+        }
+    }
+}
+
 struct Outbound {
     initial_ticket: u64,
     motion: Arc<motion::Motion>,
     replies: mpsc::Receiver<Reply>,
-    audio: mpsc::Receiver<(Instant, Vec<u8>)>,
+    audio: mpsc::Receiver<Pcm>,
     revision: watch::Receiver<Revision>,
     views: watch::Sender<Option<(Frame, Arc<[u8]>)>>,
     dropped: Arc<AtomicBool>,
@@ -216,12 +262,17 @@ async fn write_stream(
     mut out: Outbound,
 ) -> Result<()> {
     ui.ready().await;
+    let mut audio = AudioQueue {
+        rx: out.audio,
+        head: None,
+    };
     let motion = out.motion;
     let mut next_video = Instant::now();
     let mut frames = JoinSet::new();
     let mut number = 0u64;
     let mut budget = if out.compact { 32000usize } else { 80000 };
     let mut last_version = 0;
+    let mut pending_view: Option<(Instant, Delivery)> = None;
     let mut busy_until = Instant::now();
     let mut ping = tokio::time::interval_at(
         next_video + Duration::from_secs(10),
@@ -235,14 +286,14 @@ async fn write_stream(
         };
         tokio::select! {
             biased;
-            Some((at,mut bytes))=out.audio.recv()=>{
-                let remaining=Duration::from_millis(360).saturating_sub(at.elapsed());
+            Some((at,mut bytes))=audio.next()=>{
+                let remaining=AUDIO_AGE.saturating_sub(at.elapsed());
                 if !out.pipe && remaining.is_zero(){
                     out.dropped.store(true,Relaxed);
                     bail!("Speech gap before upload")
                 }
                 let limit=if out.pipe {Duration::from_millis(250)} else {remaining.min(Duration::from_millis(180))};
-                if at.elapsed()>Duration::from_millis(90){
+                if at.elapsed()>AUDIO_RESERVE{
                     budget=(budget/2).max(32000);
                     busy_until=Instant::now()+Duration::from_millis(120);
                     log("audio",format!("age_ms={} reduced_video_bytes={budget}",at.elapsed().as_millis()));
@@ -254,14 +305,26 @@ async fn write_stream(
                     }
                     log("microphone","end of pipe audio sent");
                 }else{
-                    while bytes.len()<2560 && out.audio.len()>1 {
-                        if let Ok((_,more))=out.audio.try_recv(){bytes.extend(more);}
+                    while bytes.len()<2560 && audio.rx.len()>1 {
+                        if let Ok((_,more))=audio.rx.try_recv(){bytes.extend(more);}
                     }
                     if !writer.send_timed(json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(bytes)}}}),limit).await.context("audio upload")? {
                         out.dropped.store(true,Relaxed);
                         bail!("Speech gap during upload");
                     }
                 }
+            }
+            _=std::future::ready(()), if pending_view.is_some()=>{
+                let (at,Delivery{epoch,ack,jpeg,frame,revision,ticket,context})=pending_view.take().unwrap();
+                if ctl.epoch()!=epoch || ack.is_closed(){continue;}
+                let image=screen_turn(&jpeg,context);
+                let writing=Instant::now();
+                audio.visual(at,writer.send(image)).await.context("result view")?;
+                if ctl.epoch()!=epoch || ack.is_closed(){continue;}
+                budget=video_budget(budget,jpeg.len(),at.elapsed().as_millis() as usize);
+                config::trace("imageResponseWritten",&json!({"frame":frame,"revision":revision,"view":ticket,"bytes":jpeg.len(),"via":"taggedImage","receiptAndPrepareUs":(writing-at).as_micros(),"imageWriteUs":writing.elapsed().as_micros()}))?;
+                let _=ack.send(());
+                log("feedback","continuation sent");
             }
             Some(message)=out.replies.recv()=>{
                 let (mut receipt,reply)=match message {
@@ -278,21 +341,9 @@ async fn write_stream(
                         config::trace("wireResult",result)?;
                         delivery.context["result"]=std::mem::replace(result,json!({}));
                     }
-                    if !writer.send_timed(reply,Duration::from_millis(180)).await.context("tool response")? {
-                        bail!("Tool response exceeded speech budget");
-                    }
+                    audio.visual(at,writer.send(reply)).await.context("tool response")?;
                 }
-                if let Some(Delivery{epoch,ack,jpeg,frame,revision,ticket,context})=receipt{
-                    if ctl.epoch()!=epoch || ack.is_closed(){continue;}
-                    let image=screen_turn(&jpeg,context);
-                    let left=Duration::from_millis(180).saturating_sub(at.elapsed());
-                    let writing=Instant::now();
-                    anyhow::ensure!(writer.send_timed(image,left).await.context("result view")?, "Result view exceeded speech budget");
-                    budget=video_budget(budget,jpeg.len(),at.elapsed().as_millis() as usize);
-                    config::trace("imageResponseWritten",&json!({"frame":frame,"revision":revision,"view":ticket,"bytes":jpeg.len(),"via":"taggedImage","receiptAndPrepareUs":(writing-at).as_micros(),"imageWriteUs":writing.elapsed().as_micros()}))?;
-                    let _=ack.send(());
-                    log("feedback","continuation sent");
-                }
+                pending_view=receipt.map(|delivery|(at,delivery));
             }
             _=ping.tick()=>writer.ping().await?,
             Ok(())=out.revision.changed()=>{}
@@ -345,7 +396,7 @@ async fn write_stream(
                     let text=prompt::instruction()?;
                     config::trace("instruction",&json!(text))?;
                     config::check_scope()?;
-                    writer.send_timed(prompt::message(&text,&jpeg,out.initial_ticket),Duration::from_millis(700)).await?.then_some(()).context("Initial image upload")?;
+                    audio.visual(Instant::now(),writer.send(prompt::message(&text,&jpeg,out.initial_ticket))).await.context("Initial image upload")?;
                     number=frame.number;
                     config::frame(number,&jpeg)?;
                     config::trace("initialTurnWritten",&json!({"frame":number,"revision":frame.version,"captureMs":frame.at.elapsed().as_millis(),"bytes":jpeg.len()}))?;
@@ -374,9 +425,7 @@ async fn write_stream(
                 let start=Instant::now();
                 let capture_ms=frame.at.elapsed().as_millis();
                 next_video=start+Duration::from_secs(1);
-                if !writer.send_timed(image,Duration::from_millis(if out.pipe {700} else {240})).await.context("video upload")? {
-                    bail!("video upload");
-                }
+                audio.visual(start,writer.send(image)).await.context("video upload")?;
                 let upload_ms=start.elapsed().as_millis();
                 number=frame.number;
                 config::frame(number,&jpeg)?;
@@ -1064,7 +1113,7 @@ async fn session(
                 Audio::Frame(bytes,onset,voiced,at)=>{
                     let power=bytes.chunks_exact(2).map(|s|(i16::from_le_bytes([s[0],s[1]]) as f32).powi(2)).sum::<f32>();
                     ui.level(((power/(bytes.len() as f32*0.5)).sqrt()/4600.).min(1.));
-                    if !pipe && (at.elapsed()>Duration::from_millis(360)||pcm.capacity()==0){
+                    if !pipe && (at.elapsed()>AUDIO_AGE||pcm.capacity()==0){
                         dropped.store(true,Relaxed);
                         continue;
                     }
@@ -1463,11 +1512,10 @@ async fn run(ctl: &Control, ui: &Overlay, single: bool, text_mode: bool) -> Resu
             .await;
             ctl.cancel();
             if result.is_err() {
-                history.disconnected(
-                    result
-                        .as_ref()
-                        .is_err_and(|e| e.to_string().contains("Speech gap")),
-                );
+                history.disconnected(result.as_ref().is_err_and(|e| {
+                    e.chain()
+                        .any(|cause| cause.to_string().contains("Speech gap"))
+                }));
             }
             history.compact = result
                 .as_ref()
@@ -1485,7 +1533,9 @@ async fn run(ctl: &Control, ui: &Overlay, single: bool, text_mode: bool) -> Resu
                     ui.line("Connection lost. Check the screen before continuing.");
                 }
             }
-            socket.close().await;
+            if result.is_ok() {
+                socket.close().await;
+            }
             result
         }
         .await;
@@ -1630,6 +1680,79 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn delayed_view_survives_with_and_without_queued_audio() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            WebSocketStream,
+            tungstenite::{Message, protocol::Role},
+        };
+        for (delay, correction) in [(0, false), (240, false), (240, true)] {
+            let (a, b) = tokio::io::duplex(1024);
+            let mut writer = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+            let mut reader = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            let (tx, rx) = mpsc::channel(2);
+            let mut audio = AudioQueue { rx, head: None };
+            let view = Message::Text(
+                screen_turn(&vec![0; 80771], json!({"view":1}))
+                    .to_string()
+                    .into(),
+            );
+            let start = Instant::now();
+            let sent = audio.visual(start, async {
+                writer.send(view.clone()).await?;
+                Ok(())
+            });
+            let receive = async {
+                if correction {
+                    sleep(Duration::from_millis(120)).await;
+                    tx.send((Instant::now(), vec![1])).await.unwrap();
+                    tx.send((Instant::now(), vec![2])).await.unwrap();
+                }
+                tokio::time::sleep_until(start + Duration::from_millis(delay)).await;
+                assert_eq!(reader.next().await.unwrap().unwrap(), view);
+            };
+            tokio::try_join!(sent, async {
+                receive.await;
+                Ok(())
+            })
+            .unwrap();
+            eprintln!(
+                "reader_delay_ms={delay} correction={correction} delivered_us={}",
+                start.elapsed().as_micros()
+            );
+            if correction {
+                let (at, first) = audio.next().await.unwrap();
+                eprintln!("first_queued_chunk_age_us={}", at.elapsed().as_micros());
+                assert!(at.elapsed() < AUDIO_AGE);
+                assert_eq!(first, vec![1]);
+                assert_eq!(audio.next().await.unwrap().1, vec![2]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_audio_limits_a_stalled_write_from_capture_time() {
+        let (tx, rx) = mpsc::channel(2);
+        let mut audio = AudioQueue { rx, head: None };
+        let start = Instant::now();
+        let at = start - Duration::from_millis(200);
+        tx.send((at, vec![1])).await.unwrap();
+        let result = audio
+            .visual(start, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(result.to_string().contains("Speech gap"));
+        eprintln!(
+            "stalled_write_us={} oldest_chunk_age_us={}",
+            start.elapsed().as_micros(),
+            at.elapsed().as_micros()
+        );
+        assert!(at.elapsed() >= AUDIO_AGE - AUDIO_RESERVE);
+        assert!(at.elapsed() < AUDIO_AGE);
+        assert_eq!(audio.next().await.unwrap().0, at);
+    }
+
     #[test]
     fn fresh_frame_and_interruption() {
         let area = desktop::Area {
