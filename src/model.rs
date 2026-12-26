@@ -188,13 +188,7 @@ impl Model {
             socket.0.send(json!({"toolResponse":{"functionResponses":[{"id":id,"name":"act","scheduling":"SILENT","response":{}}]}})).await?;
         }
         let mut parts = Vec::new();
-        let images = usize::from(jpeg.is_some());
         if let Some(data) = jpeg {
-            if config::tracing() {
-                static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-                let seq = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                config::artifact(&format!("window-{seq:03}.jpg"), &data)?;
-            }
             parts
                 .push(json!({"inlineData":{"mimeType":"image/jpeg","data":STANDARD.encode(data)}}));
         }
@@ -212,7 +206,6 @@ impl Model {
                 .await
                 .context("decision timeout")??;
             if let Some(usage) = msg.get("usageMetadata") {
-                config::usage(&json!({"kind":kind,"images":images,"usage":usage}))?;
                 let count = usage["totalTokenCount"]
                     .as_u64()
                     .context("Missing token count")?;
@@ -261,10 +254,8 @@ impl Model {
                             let until = Instant::now() + Duration::from_secs(15);
                             loop {
                                 let (_, packet) = timeout_at(until, socket.1.read()).await??;
-                                if let Some(usage) = packet.get("usageMetadata") {
-                                    return config::usage(
-                                        &json!({"kind":kind,"images":images,"usage":usage}),
-                                    );
+                                if packet.get("usageMetadata").is_some() {
+                                    return Ok(());
                                 }
                             }
                         }));

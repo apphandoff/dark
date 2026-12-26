@@ -96,8 +96,8 @@ impl std::fmt::Display for Fault {
 impl std::error::Error for Fault {}
 type Stream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct Socket(pub Writer, pub Reader);
-pub struct Writer(futures_util::stream::SplitSink<Stream, Message>);
-pub struct Reader(futures_util::stream::SplitStream<Stream>);
+pub struct Writer(futures_util::stream::SplitSink<Stream, Message>, u32);
+pub struct Reader(futures_util::stream::SplitStream<Stream>, u32);
 impl Socket {
     pub async fn open(key: &Key, setup: Value) -> Result<Self> {
         let mut req = URL.into_client_request()?;
@@ -132,7 +132,13 @@ impl Socket {
             ),
         );
         let (sink, rx) = ws.split();
-        let mut socket = Self(Writer(sink), Reader(rx));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let session = if crate::config::tracing() && std::env::var_os("DARK_TEXT").is_some() {
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        };
+        let mut socket = Self(Writer(sink, session), Reader(rx, session));
         socket.0.send(setup).await.context("setup upload")?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
@@ -150,6 +156,7 @@ impl Socket {
 }
 impl Writer {
     pub async fn send_timed(&mut self, msg: Value, limit: Duration) -> Result<bool> {
+        anyhow::ensure!(self.1 == 0, "Unexpected streaming input during text trial");
         match timeout(limit, self.0.send(Message::Text(msg.to_string().into()))).await {
             Ok(Ok(())) => Ok(true),
             Ok(Err(e)) => Err(e).context("WebSocket send"),
@@ -157,6 +164,10 @@ impl Writer {
         }
     }
     pub async fn send(&mut self, msg: Value) -> Result<()> {
+        anyhow::ensure!(
+            self.1 == 0 || msg.get("realtimeInput").is_none(),
+            "Unexpected streaming input during text trial"
+        );
         timeout(
             Duration::from_secs(8),
             self.0.send(Message::Text(msg.to_string().into())),
@@ -164,6 +175,9 @@ impl Writer {
         .await
         .context("WebSocket write timeout")?
         .context("WebSocket send")?;
+        if self.1 != 0 {
+            crate::config::packet(self.1, "out", &msg)?;
+        }
         Ok(())
     }
 }
@@ -186,6 +200,13 @@ impl Reader {
                 }
                 _ => continue,
             };
+            if self.1 != 0 {
+                for field in ["toolCall", "usageMetadata"] {
+                    if let Some(data) = v.get(field) {
+                        crate::config::packet(self.1, field, data)?;
+                    }
+                }
+            }
             if let Some(error) = v.get("error") {
                 return Err(Fault::remote(
                     error["code"].as_u64().unwrap_or(0) as u16,

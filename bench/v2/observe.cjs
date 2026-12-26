@@ -202,13 +202,17 @@ function score(){
   const result=require('./cursor.cjs').measurement(raw,agentCode,fatal)
   const {maxDelta}=result
   if(mode!=='profile'){
-    const usagePath=file('live/usage.jsonl')
-    const rows=fs.existsSync(usagePath)?fs.readFileSync(usagePath,'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse):[]
-    const total=r=>(r.usage.totalTokenCount??NaN)-(r.usage.cachedContentTokenCount||0)
-    result.uncached=rows.reduce((sum,r)=>sum+total(r),0)
-    result.actor=rows.filter(r=>r.kind==='actor').reduce((sum,r)=>sum+total(r),0)
-    result.images=rows.reduce((sum,r)=>sum+r.images,0)
-    result.verifierUsage=rows.some(r=>r.kind==='verify')
+    try{
+      const raw=fs.readFileSync(file('live/wire.jsonl'),'utf8')
+      const {rows,metrics}=require('./wire.cjs').audit(raw,prompt,(i,data)=>{
+        fs.writeFileSync(file('live/window-'+String(i).padStart(3,'0')+'.jpg'),data)
+      })
+      fs.writeFileSync(file('live/usage.jsonl'),rows.map(r=>JSON.stringify(r)).join('\n')+'\n')
+      Object.assign(result,metrics)
+    }catch(e){
+      result.auditError=e.message.slice(0,140)
+      result.eligible=false
+    }
     if(!result.error&&mode==='canvas'){
       const grade=spawnSync('python',[path.join(__dirname,'rubric.py'),dir],{stdio:'inherit',windowsHide:true})
       const visual=JSON.parse(fs.readFileSync(file('visual.json'),'utf8'))

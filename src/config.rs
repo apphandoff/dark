@@ -106,19 +106,15 @@ pub fn check_scope(owner: Owner, area: Area) -> Result<()> {
 pub fn tracing() -> bool {
     TRACE.get().is_some()
 }
-pub fn artifact(name: &str, bytes: &[u8]) -> Result<()> {
+pub fn packet(session: u32, direction: &str, packet: &serde_json::Value) -> Result<()> {
     if let Some((dir, _, _)) = TRACE.get() {
-        fs::write(dir.join(name), bytes)?;
-    }
-    Ok(())
-}
-pub fn usage(value: &serde_json::Value) -> Result<()> {
-    if let Some((dir, _, _)) = TRACE.get() {
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITER.lock().unwrap();
         let mut f = fs::OpenOptions::new()
-            .append(true)
             .create(true)
-            .open(dir.join("usage.jsonl"))?;
-        writeln!(f, "{value}")?;
+            .append(true)
+            .open(dir.join("wire.jsonl"))?;
+        writeln!(f, "[{session},\"{direction}\",{packet}]")?;
     }
     Ok(())
 }
