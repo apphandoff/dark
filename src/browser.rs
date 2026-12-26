@@ -254,7 +254,13 @@ impl Browser {
                 )
                 .await
             }
-            "press" => self.chord(a.key.as_deref().context("Missing key")?).await,
+            "press" => {
+                ensure!(
+                    node.is_none_or(|n| n.flags.split_whitespace().any(|s| s == "focused=true")),
+                    "Key target lost focus"
+                );
+                self.chord(a.key.as_deref().context("Missing key")?).await
+            }
             "type" => {
                 let text = a.text.as_deref().context("Missing text")?;
                 if node.is_some() || a.x.is_some() {

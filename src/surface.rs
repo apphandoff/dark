@@ -83,22 +83,35 @@ impl View {
 pub fn expand(lines: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
     let mut out = Vec::new();
     for step in lines {
-        if step["op"] == "series" {
-            let values = step["values"].as_array().context("Missing series values")?;
+        if step["op"] == "series"
+            || step["op"] == "type" && (step.get("key").is_some() || step.get("values").is_some())
+        {
             let key = step["key"]
                 .as_str()
-                .context("Specify the key after each value")?;
-            let id = step["id"]
-                .as_u64()
-                .context("Series requires an editable control")?;
-            ensure!(
-                !values.is_empty() && values.len() <= 24 && !key.is_empty(),
-                "Invalid series"
-            );
-            for value in values {
+                .filter(|s| !s.trim().is_empty())
+                .context("Missing commit key")?;
+            let entries = match (step.get("text"), step.get("values")) {
+                (Some(v), None) if step["op"] == "type" => std::slice::from_ref(v),
+                (None, Some(list)) if step["id"].is_u64() => {
+                    list.as_array().context("Expected values")?.as_slice()
+                }
+                _ => bail!("Ambiguous entry"),
+            };
+            ensure!((1..=24).contains(&entries.len()), "Invalid entry count");
+            for value in entries {
                 ensure!(value.is_string(), "Literal values required");
-                out.push(serde_json::json!({"op":"type","id":id,"text":value}));
-                out.push(serde_json::json!({"op":"press","key":key}));
+                let mut entry = step.clone();
+                let fields = entry.as_object_mut().unwrap();
+                fields.remove("key");
+                fields.remove("values");
+                entry["op"] = "type".into();
+                entry["text"] = value.clone();
+                out.push(entry);
+                let mut commit = serde_json::json!({"op":"press","key":key});
+                if let Some(id) = step.get("id") {
+                    commit["id"] = id.clone()
+                }
+                out.push(commit);
             }
         } else {
             out.push(step.clone())
@@ -129,7 +142,7 @@ impl Action {
                     .is_some_and(|s| s.len() <= 4096 && !s.contains(['\r', '\n'])),
                 "Use press for control keys"
             ),
-            "press" => ensure!(a.id.is_none() && a.x.is_none(), "keys use active field"),
+            "press" => ensure!(a.x.is_none(), "keys use active field"),
             "drag" | "click" | "double" | "scroll" => ensure!(
                 a.id.is_some() != a.x.is_some() && (a.op == "drag") == a.to.is_some(),
                 "use one target"
@@ -179,6 +192,23 @@ fn repeated_entry_is_one_decision_with_independent_delta_checks() {
     let out = expand(batch.as_array().unwrap()).unwrap();
     assert_eq!(out.len(), 16);
     assert_eq!(out[0], serde_json::json!({"op":"type","id":7,"text":"w"}));
-    assert_eq!(out[15], serde_json::json!({"op":"press","key":"Enter"}));
+    assert_eq!(
+        out[15],
+        serde_json::json!({"op":"press","id":7,"key":"Enter"})
+    );
     assert!(expand(&[serde_json::json!({"op":"series","id":7,"values":["w","x"]})]).is_err());
+}
+
+#[test]
+fn entry_and_commit_preserve_the_chosen_field() {
+    let together = serde_json::json!([{"id":1,"key":"Return","op":"type","text":"recycling"}]);
+    let split = serde_json::json!([{"id":1,"op":"type","text":"recycling"},{"id":1,"key":"Return","op":"press"}]);
+    let steps = expand(together.as_array().unwrap()).unwrap();
+    assert_eq!(steps, expand(split.as_array().unwrap()).unwrap());
+    for step in steps {
+        assert_eq!(
+            Action::parse(&step.to_string(), 960, 840).unwrap().id,
+            Some(1)
+        );
+    }
 }

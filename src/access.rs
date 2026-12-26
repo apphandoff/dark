@@ -331,6 +331,12 @@ impl Access {
                 if handle != 0 {
                     native = Some(Owner::of(handle).context("Native control is gone")?);
                 }
+                if a.op == "press" {
+                    ensure!(
+                        native.is_some() || el.CurrentHasKeyboardFocus()?.as_bool(),
+                        "Key target lost focus"
+                    );
+                }
                 if a.op == "click" {
                     self.last = None;
                     if let Ok(p) =
