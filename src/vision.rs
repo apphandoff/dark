@@ -74,7 +74,7 @@ impl Feed {
             let pump = || -> Result<()> {
                 let mut stream = Stream::open(owner, area)?;
                 while !tx.is_closed() {
-                    config::check_scope()?;
+                    config::check_scope(owner, area)?;
                     if let Some((at, image)) = stream.next()? {
                         force.store(false, Ordering::Release);
                         tx.send_replace(Some(Sample {

@@ -71,7 +71,6 @@ pub fn keys(dir: &Path) -> Result<Vec<Key>> {
 static SECRETS: std::sync::OnceLock<Vec<Key>> = std::sync::OnceLock::new();
 
 use crate::desktop::{Area, Owner};
-static TARGET: std::sync::OnceLock<(Owner, Area)> = std::sync::OnceLock::new();
 static TRACE: std::sync::OnceLock<(PathBuf, Owner, Area)> = std::sync::OnceLock::new();
 static TRACE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static EVENTS: std::sync::OnceLock<std::sync::Mutex<(BufWriter<fs::File>, usize)>> =
@@ -83,9 +82,6 @@ pub fn bind(owner: Owner, dir: Option<PathBuf>) -> Result<Area> {
         area.w >= 100 && area.h >= 100 && owner.pid != std::process::id(),
         "Invalid target"
     );
-    TARGET
-        .set((owner, area))
-        .map_err(|_| anyhow::anyhow!("Already bound"))?;
     if let Some(path) = dir {
         fs::create_dir_all(&path)?;
         let writer = BufWriter::new(fs::File::create_new(path.join("events.jsonl"))?);
@@ -93,16 +89,15 @@ pub fn bind(owner: Owner, dir: Option<PathBuf>) -> Result<Area> {
         let _ = EVENTS.set(std::sync::Mutex::new((writer, 0)));
         let _ = TRACE.set((path, owner, area));
     }
-    check_scope()?;
+    check_scope(owner, area)?;
     Ok(area)
 }
 
-pub fn check_scope() -> Result<()> {
+pub fn check_scope(owner: Owner, area: Area) -> Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-    let (owner, area) = TARGET.get().context("No target window")?;
     ensure!(
-        Owner::of(owner.hwnd) == Some(*owner)
-            && owner.bounds()? == *area
+        Owner::of(owner.hwnd) == Some(owner)
+            && owner.bounds()? == area
             && unsafe { IsWindowVisible(owner.hwnd as _) != 0 && IsIconic(owner.hwnd as _) == 0 },
         "Target closed, minimized or moved"
     );

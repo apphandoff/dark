@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 struct Job {
@@ -108,7 +107,7 @@ pub async fn run(
     goal: String,
     target: &mut Target,
     model: &mut Model,
-    cancel: &AtomicBool,
+    permit: &crate::authority::Permit,
 ) -> Result<String> {
     model.reset();
     let mut job = Job::new(goal);
@@ -119,7 +118,7 @@ pub async fn run(
     let mut issued = HashSet::new();
     let mut final_batch = false;
     for ticket in 1..=64 {
-        ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
+        ensure!(permit.active(), "Interrupted");
         let image = visual || current.canvas;
         let context = job.request(ticket, &current, w, h, image);
         let reply = if std::mem::take(&mut final_batch) {
@@ -131,9 +130,9 @@ pub async fn run(
                 None
             };
             config::trace("observation", &context)?;
-            model.ask(context, jpeg, false).await?
+            tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.ask(context,jpeg,false)=>r? }
         };
-        ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
+        ensure!(permit.active(), "Interrupted");
         if let Some(s) = reply["feedback"].as_str().filter(|v| !v.is_empty()) {
             config::log("model-feedback", s);
             target.ui.feedback()
@@ -159,8 +158,8 @@ pub async fn run(
             if !final_state.canvas {
                 check["untrustedFinalState"] = json!(final_state.text())
             }
-            let verdict = model.ask(check, picture, true).await?;
-            ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
+            let verdict = tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.ask(check,picture,true)=>r? };
+            ensure!(permit.active(), "Interrupted");
             let reason = verdict["reason"]
                 .as_str()
                 .context("Verifier omitted finding")?;
@@ -227,7 +226,7 @@ pub async fn run(
             } else if a.x.is_some() && !image {
                 Err(anyhow::anyhow!("Use a visible handle or request look"))
             } else {
-                target.step(&current, &a, cancel).await
+                target.step(&current, &a, &permit.cancelled).await
             };
             match job.record(signature, line, result)? {
                 Some(next) => current = next,

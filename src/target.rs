@@ -16,6 +16,7 @@ enum Route {
     Page(Browser),
 }
 pub struct Target {
+    owner: Owner,
     route: Route,
     registry: Registry,
     pub area: Area,
@@ -30,6 +31,7 @@ impl Target {
             None => Route::Native(Access::open(owner, area)?),
         };
         Ok(Self {
+            owner,
             route,
             area,
             feed: Feed::start(owner, area),
@@ -41,7 +43,7 @@ impl Target {
     pub async fn read(&mut self) -> Result<View> {
         let at = Instant::now();
         for attempt in 0..3 {
-            config::check_scope()?;
+            config::check_scope(self.owner, self.area)?;
             let (source, result) = match &mut self.route {
                 Route::Native(h) => ("uia", h.snapshot()),
                 Route::Page(h) => ("cdp", h.snapshot().await),
@@ -65,7 +67,7 @@ impl Target {
         unreachable!()
     }
     pub async fn image(&mut self) -> Result<Vec<u8>> {
-        config::check_scope()?;
+        config::check_scope(self.owner, self.area)?;
         let now = Instant::now();
         let frame = self.feed.fresh(now, now + Duration::from_secs(2)).await?;
         let data = frame.jpeg()?;
@@ -74,7 +76,7 @@ impl Target {
         Ok(data)
     }
     async fn send(&mut self, a: &Action, node: Option<&Node>, cancel: &AtomicBool) -> Result<()> {
-        config::check_scope()?;
+        config::check_scope(self.owner, self.area)?;
         ensure!(!cancel.load(Ordering::Acquire), "interrupted");
         let p = node
             .and_then(|n| n.point)

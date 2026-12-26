@@ -1,6 +1,9 @@
 use crate::{
     audio::{self, Audio},
-    config, model,
+    authority::{Authority, Permit},
+    config,
+    desktop::Owner,
+    model,
     overlay::Overlay,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,11 +18,18 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+#[derive(Clone)]
+pub struct Request {
+    pub words: String,
+    pub owner: Option<Owner>,
+    pub permit: Arc<Permit>,
+}
+
 pub async fn listen(
     key: config::Key,
     ui: Overlay,
-    cancel: Arc<AtomicBool>,
-    jobs: mpsc::Sender<String>,
+    cancel: Authority,
+    jobs: tokio::sync::watch::Sender<Option<Request>>,
     pipe: bool,
 ) -> Result<()> {
     let setup = json!({"setup":{"model":"models/gemini-4-live","generationConfig":{"responseModalities":["AUDIO"]},"inputAudioTranscription":{},"contextWindowCompression":{"triggerTokens":"8192","slidingWindow":{"targetTokens":"2048"}},"systemInstruction":{"parts":[{"text":"Transcribe only. Never speak. Call heard with the complete verbatim instruction, including constraints. Do not answer or carry it out."}]},"tools":[{"functionDeclarations":[{"name":"heard","parameters":{"type":"OBJECT","properties":{"words":{"type":"STRING"}},"required":["words"]}}]}]}});
@@ -35,13 +45,13 @@ pub async fn listen(
     };
     tokio::pin!(capture);
     let mut ended = false;
-    let mut armed = false;
+    let mut armed = None;
     let mut partial = String::new();
     let mut cutoff = None;
     ui.status("Listening");
     loop {
         if dropped.load(Ordering::Acquire) {
-            cancel.store(true, Ordering::Release);
+            cancel.stop();
             bail!("Speech gap")
         }
         tokio::select! {
@@ -49,7 +59,7 @@ pub async fn listen(
             Some(frame)=frames.recv()=> {
                 let message=match frame{
                     Audio::Frame(pcm,onset,speaking,at)=>{
-                        if onset {cancel.store(true,Ordering::Release);armed=true;}
+                        if onset {armed=Some((Owner::current(),cancel.begin().context("Stopped")?));}
                         ensure!(at.elapsed()<Duration::from_millis(350),"Speech gap before upload");
                         ui.level(if speaking{0.5}else{0.});
                         json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(pcm)}}})
@@ -69,9 +79,8 @@ pub async fn listen(
                     call["args"]["words"].as_str()
                 }else if c["turnComplete"]==true{Some(partial.as_str())}else{None};
                 if let Some(text)=words{
-                    if armed && !text.trim().is_empty(){
-                        jobs.send(text.trim().to_owned()).await.context("Voice receiver closed")?;
-                        armed=false;
+                    if !text.trim().is_empty() && let Some((owner,permit))=armed.take(){
+                        jobs.send_replace(Some(Request{words:text.trim().to_owned(),owner,permit}));
                         if pipe{return Ok(())}
                     }
                     partial.clear();

@@ -42,6 +42,7 @@ impl Drop for Apartment {
 }
 
 pub struct Stream {
+    owner: crate::desktop::Owner,
     item: GraphicsCaptureItem,
     gpu: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
@@ -75,7 +76,7 @@ impl Stream {
             let mut frequency = 0;
             QueryPerformanceFrequency(&mut frequency)?;
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            crate::config::check_scope()?;
+            crate::config::check_scope(owner, area)?;
             let item: GraphicsCaptureItem =
                 interop.CreateForWindow(windows::Win32::Foundation::HWND(owner.hwnd as _))?;
             let size = item.Size()?;
@@ -133,6 +134,7 @@ impl Stream {
             )?;
             let (pool, session, signal, token) = Self::start(&gpu, &item)?;
             Ok(Self {
+                owner,
                 item,
                 gpu,
                 area,
@@ -173,7 +175,7 @@ impl Stream {
         Ok((pool, session, signal, token))
     }
     pub fn refresh(&mut self) -> Result<()> {
-        crate::config::check_scope()?;
+        crate::config::check_scope(self.owner, self.area)?;
         let fresh = Self::start(&self.gpu, &self.item)?;
         let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.session.Close();

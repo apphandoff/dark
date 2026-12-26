@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod access;
 mod audio;
+mod authority;
 mod browser;
 mod canvas;
 mod capture;
@@ -16,15 +17,10 @@ mod vision;
 mod voice;
 
 use anyhow::{Context, Result, ensure};
+use authority::Authority;
 use desktop::Owner;
 use overlay::Overlay;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use target::Target;
 
 async fn start() -> Result<()> {
@@ -38,7 +34,7 @@ async fn start() -> Result<()> {
         (text.is_none() && !profile) || trace.is_some(),
         "Trial requires isolated target"
     );
-    let owner = if trace.is_some() {
+    let pinned = if trace.is_some() {
         let hwnd = env("DARK_TRACE_HWND").context("Missing target")?.parse()?;
         let owner = Owner::of(hwnd).context("Target unavailable")?;
         ensure!(
@@ -48,25 +44,33 @@ async fn start() -> Result<()> {
                     .parse::<u32>()?,
             "Wrong process"
         );
-        owner
+        Some((owner, config::bind(owner, trace.map(Into::into))?))
     } else {
-        Owner::current().context("No active target")?
+        None
     };
-    let area = config::bind(owner, trace.map(Into::into))?;
     let ui = Overlay::start()?;
     ui.ready().await;
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Authority::new();
     let watch = cancel.clone();
     let status = ui.clone();
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let exit = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {_=status.stopped()=>{},_=desktop::escape()=>{}}
-        watch.store(true, Ordering::Release);
+        watch.stop();
         exit.notify_one()
     });
-    let mut target = Target::open(owner, area, env("DARK_CDP_WS"), ui.clone()).await?;
+    let open = |owner, area| {
+        Target::open(
+            owner,
+            area,
+            pinned.and_then(|_| env("DARK_CDP_WS")),
+            ui.clone(),
+        )
+    };
     if profile {
+        let (owner, area) = pinned.context("Profile requires target")?;
+        let mut target = open(owner, area).await?;
         for _ in 0..5 {
             target.read().await?;
         }
@@ -79,36 +83,62 @@ async fn start() -> Result<()> {
             !goal.trim().is_empty() && goal.len() < 500 && !goal.contains(['\r', '\n']),
             "Invalid prompt"
         );
-        let result = job::run(goal, &mut target, &mut actor, &cancel)
+        let permit = cancel.begin().context("Stopped")?;
+        let (owner, area) = pinned.context("Trial requires target")?;
+        let mut target = open(owner, area).await?;
+        let result = job::run(goal, &mut target, &mut actor, &permit)
             .await
             .map(|s| ui.line(&s));
         actor.finish_accounting().await?;
         return result;
     }
-    let (tx, mut instructions) = tokio::sync::mpsc::channel(1);
+    let (tx, mut instructions) = tokio::sync::watch::channel(None);
     let mic = ui.clone();
     let interrupted = cancel.clone();
     tokio::spawn(async move {
         let result = voice::listen(key, mic, interrupted.clone(), tx, pipe).await;
         if let Err(e) = result {
-            interrupted.store(true, Ordering::Release);
+            interrupted.stop();
             config::log("speech", e)
         }
     });
     loop {
         ui.status("Listening");
-        let goal = tokio::select! {
+        tokio::select! {
             _=shutdown.notified()=>return Ok(()),
-            item=instructions.recv()=>item.context("Voice channel closed")?,
+            item=instructions.changed()=>item.context("Voice channel closed")?,
         };
-        cancel.store(false, Ordering::Release);
+        let Some(voice::Request {
+            words,
+            owner,
+            permit,
+        }) = instructions.borrow_and_update().clone()
+        else {
+            continue;
+        };
+        if !permit.active() {
+            continue;
+        }
         ui.status("Working");
-        match job::run(goal, &mut target, &mut actor, &cancel).await {
+        let result = async {
+            let (owner, area) = match pinned {
+                Some(v) => v,
+                None => {
+                    let window = owner.context("No window at speech onset")?;
+                    (window, config::bind(window, None)?)
+                }
+            };
+            let mut target = open(owner, area).await?;
+            job::run(words, &mut target, &mut actor, &permit).await
+        }
+        .await;
+        match result {
+            _ if !permit.active() => continue,
             Ok(report) => ui.line(&report),
             Err(e) if pipe => return Err(e),
             Err(e) => {
                 config::log("operator", format!("{e:#}"));
-                if !cancel.load(Ordering::Acquire) {
+                if permit.active() {
                     ui.line("Task stopped before verification.")
                 }
             }
