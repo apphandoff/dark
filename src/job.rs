@@ -16,7 +16,7 @@ pub(crate) struct Job {
     pub steps: VecDeque<String>,
     pub failures: VecDeque<String>,
     blocked: HashSet<(u64, String)>,
-    pub remaining: String,
+    pub remaining: VecDeque<String>,
     stagnant: u32,
     pub changes: u32,
 }
@@ -50,13 +50,28 @@ fn identity(a: &Action, view: &View) -> String {
 impl Job {
     fn new(goal: String) -> Self {
         Self {
-            remaining: goal.clone(),
+            remaining: VecDeque::new(),
             goal,
             steps: VecDeque::new(),
             failures: VecDeque::new(),
             blocked: HashSet::new(),
             stagnant: 0,
             changes: 0,
+        }
+    }
+    fn interrupted_plan(&mut self, unissued: &[serde_json::Value]) {
+        self.remaining.clear();
+        for step in unissued.iter().take(5) {
+            if let Some(op) = step["op"].as_str() {
+                let detail = step["text"]
+                    .as_str()
+                    .or_else(|| step["key"].as_str())
+                    .unwrap_or("");
+                keep(
+                    &mut self.remaining,
+                    format!("{op} {detail}").trim().to_owned(),
+                );
+            }
         }
     }
     fn record(
@@ -119,9 +134,6 @@ pub async fn run(
             config::log("model-feedback", s);
             target.ui.feedback()
         }
-        if let Some(s) = reply["remaining"].as_str() {
-            job.remaining = s.chars().take(300).collect()
-        }
         let lines = reply["steps"]
             .as_array()
             .map(Vec::as_slice)
@@ -148,6 +160,7 @@ pub async fn run(
                 return Ok(reason.to_owned());
             }
             ensure!(claims < 2, "Verification failed: {reason}");
+            keep(&mut job.remaining, reason.to_owned());
             keep(
                 &mut job.failures,
                 format!("Verification rejected: {reason}"),
@@ -176,12 +189,14 @@ pub async fn run(
         let allowed: HashSet<_> = current.nodes.keys().copied().collect();
         visual = false;
         let initial_count = job.changes;
-        for line in lines {
+        job.remaining.clear();
+        for (index, line) in lines.iter().enumerate() {
             let encoded = line.to_string();
             let line = encoded.as_str();
             let a = match Action::parse(line, w, h) {
                 Ok(a) => a,
                 Err(e) => {
+                    job.interrupted_plan(&lines[index + 1..]);
                     job.record((state(&current), line.to_owned()), line, Err(e))?;
                     break;
                 }
@@ -205,6 +220,7 @@ pub async fn run(
             match job.record(signature, line, result)? {
                 Some(next) => current = next,
                 None => {
+                    job.interrupted_plan(&lines[index + 1..]);
                     visual = true;
                     break;
                 }
@@ -217,6 +233,16 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aborted_batch_keeps_intent_without_reusing_handles_or_points() {
+        let mut job = Job::new("update".into());
+        job.interrupted_plan(&[
+            json!({"op":"click","id":18}),
+            json!({"op":"type","x":420,"y":999,"text":"heading"}),
+        ]);
+        assert_eq!(job.remaining, ["click", "type heading"]);
+        assert!(job.steps.is_empty());
+    }
     #[test]
     fn zero_delta_retires_action_and_stops_batch() {
         let mut job = Job::new("update draft".into());

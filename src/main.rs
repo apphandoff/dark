@@ -104,7 +104,6 @@ async fn start() -> Result<()> {
         }
     });
     loop {
-        ui.status("Listening");
         tokio::select! {
             _=shutdown.notified()=>return Ok(()),
             item=instructions.changed()=>item.context("Voice channel closed")?,
@@ -118,6 +117,7 @@ async fn start() -> Result<()> {
             continue;
         };
         if !permit.active() {
+            ui.status("Listening");
             continue;
         }
         ui.status("Working");
@@ -134,7 +134,7 @@ async fn start() -> Result<()> {
         }
         .await;
         match result {
-            _ if !permit.active() => continue,
+            _ if !permit.active() => {}
             Ok(report) => ui.line(&report),
             Err(e) if pipe => return Err(e),
             Err(e) => {
@@ -147,6 +147,7 @@ async fn start() -> Result<()> {
         if pipe {
             return Ok(());
         }
+        ui.status("Listening");
     }
 }
 

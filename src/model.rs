@@ -143,7 +143,7 @@ impl Model {
         seen: &crate::target::Observation,
     ) -> Result<Value> {
         let mut context = json!({"view":ticket,"goal":job.goal,"observedChanges":job.changes,"recent":job.steps,"failed":job.failures});
-        if job.remaining != job.goal {
+        if !job.remaining.is_empty() {
             context["remaining"] = json!(job.remaining)
         }
         if let Some(size) = seen.dimensions() {
