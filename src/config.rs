@@ -230,6 +230,13 @@ pub fn frame(number: u64, jpeg: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub fn video_frame(number: u64, jpeg: &[u8]) -> Result<()> {
+    if let Some((dir, _, _)) = TRACE.get() {
+        fs::write(dir.join(format!("{number:02}.video.jpg")), jpeg)?;
+    }
+    Ok(())
+}
+
 pub fn feedback_panel(
     panel: &mut crate::desktop::Dib,
     stop: &mut crate::desktop::Dib,

@@ -629,17 +629,22 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
     Ok(())
 }
 
+pub struct Encoded {
+    pub decision: Vec<u8>,
+    pub video: Option<Vec<u8>>,
+}
+
 impl Overlay {
     pub fn holds(&self) -> String {
         self.0.state.view.lock().unwrap().held.clone()
     }
     pub fn capture(
         &self,
-        clean: Arc<desktop::Scene>,
+        clean: &desktop::Scene,
         region: Area,
         tip: Option<[i32; 2]>,
-        budget: usize,
-    ) -> Result<(Arc<desktop::Scene>, Vec<u8>)> {
+        video_budget: Option<usize>,
+    ) -> Result<Encoded> {
         let a = clean.area;
         ensure!(
             self.0.state.ready.load(Relaxed) && desktop::interactive() && a.w > 0 && a.h > 0,
@@ -666,13 +671,14 @@ impl Overlay {
                 }
             }
         }
-        let mut limit = if region != a {
-            region.w.max(region.h)
-        } else if budget < 75000 {
-            960
-        } else {
-            1280
-        };
+        Self::encode(&native, a, region, video_budget)
+    }
+    fn encode(native: &Dib, a: Area, region: Area, video_budget: Option<usize>) -> Result<Encoded> {
+        let mut limit = region.w.max(region.h);
+        if region == a {
+            limit = limit.min(1280);
+        }
+        let mut decision = None;
         let mut quality = if region != a { 91 } else { 79 };
         loop {
             let scale = (limit as f64 / f64::from(region.w.max(region.h))).min(1.);
@@ -711,13 +717,51 @@ impl Overlay {
                 h as _,
                 image::ExtendedColorType::Rgb8,
             )?;
-            if jpeg.len() <= budget || limit <= 360 {
-                return Ok((clean, jpeg));
-            }
+            let Some(budget) = video_budget.filter(|b| jpeg.len() > *b && limit > 360) else {
+                return Ok(match decision {
+                    Some(full) => Encoded {
+                        decision: full,
+                        video: Some(jpeg),
+                    },
+                    None => Encoded {
+                        decision: jpeg,
+                        video: None,
+                    },
+                });
+            };
             limit = ((limit as f64 * (budget as f64 / jpeg.len() as f64).sqrt()) as i32)
                 .min(limit * 4 / 5)
                 .max(360);
+            decision.get_or_insert(jpeg);
             quality = if region != a { 76 } else { 61 };
         }
     }
+}
+
+#[test]
+fn video_pressure_preserves_decision_pixels() -> Result<()> {
+    let area = Area {
+        x: 0,
+        y: 0,
+        w: 960,
+        h: 540,
+    };
+    let mut native = Dib::new(area.w, area.h)?;
+    for (i, px) in native.pixels().iter_mut().enumerate() {
+        *px = [i as u8, (i / 19) as u8, (i / 71) as u8, 255];
+    }
+    let direct = Overlay::encode(&native, area, area, None)?;
+    let periodic = Overlay::encode(&native, area, area, Some(32000))?;
+    let video = periodic.video.unwrap();
+    let image = image::load_from_memory(&direct.decision)?;
+    assert_eq!((image.width(), image.height()), (960, 540));
+    assert!(direct.video.is_none());
+    assert!(video.len() < direct.decision.len());
+    assert!(direct.decision == periodic.decision);
+    eprintln!(
+        "decision_bytes={} video_bytes={}",
+        direct.decision.len(),
+        video.len()
+    );
+    Ok(())
 }

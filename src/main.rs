@@ -367,16 +367,17 @@ async fn write_stream(
                     config::check_scope()?;
                     anyhow::ensure!(owner==desktop::Owner::current(),"Focus changed during capture");
                     let encoding=Instant::now();
-                    let (image,jpeg)=ui.capture(source,region,pointer,budget)?;
+                    let periodic=!result && !(number==0 && prompt::enabled());
+                    let encoded=ui.capture(&source,region,pointer,periodic.then_some(budget))?;
                     if result {
                         config::trace("decisionCapture",&json!({"frame":number+1,"revision":version,"queueUs":(began-queued).as_micros(),"sampleUs":(encoding-began).as_micros(),"encodeUs":encoding.elapsed().as_micros()}))?;
                     }
-                    let frame=Frame{motion,features,version,number:number+1,at,owner,area,region,bounds,pointer,focus,image};
-                    Ok::<_,anyhow::Error>((frame,jpeg))
+                    let frame=Frame{motion,features,version,number:number+1,at,owner,area,region,bounds,pointer,focus,image:source};
+                    Ok::<_,anyhow::Error>((frame,encoded))
                 });
             }
             Some(captured)=frames.join_next()=>{
-                let (frame,jpeg)=match captured.context("capture worker")?{
+                let (frame,overlay::Encoded{decision:jpeg,video})=match captured.context("capture worker")?{
                     Ok(image)=>image,
                     Err(e)=>{
                         log("capture",format!("{e:#}"));
@@ -421,7 +422,9 @@ async fn write_stream(
                     out.views.send_replace(Some((Frame{number,..frame},jpeg.into())));
                     continue;
                 }
-                let image=json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":STANDARD.encode(&jpeg)}}});
+                let stream=video.as_deref().unwrap_or(&jpeg);
+                let len=stream.len();
+                let image=json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":STANDARD.encode(stream)}}});
                 let start=Instant::now();
                 let capture_ms=frame.at.elapsed().as_millis();
                 next_video=start+Duration::from_secs(1);
@@ -429,7 +432,8 @@ async fn write_stream(
                 let upload_ms=start.elapsed().as_millis();
                 number=frame.number;
                 config::frame(number,&jpeg)?;
-                config::trace("frameWritten",&json!({"frame":number,"revision":frame.version,"captureMs":capture_ms,"writeMs":upload_ms}))?;
+                if let Some(video)=video { config::video_frame(number,&video)?; }
+                config::trace("frameWritten",&json!({"frame":number,"revision":frame.version,"captureMs":capture_ms,"writeMs":upload_ms,"bytes":len,"decisionBytes":jpeg.len()}))?;
                 last_version=frame.version;
                 budget=video_budget(budget,len,upload_ms as usize);
 

@@ -1,5 +1,9 @@
 # Decisions driven by live failures
 
+## P-038 · Keep decision pixels stable under backpressure
+
+Keep the first full JPEG as the decision image and generate a smaller copy only for an over-budget periodic upload. The local frame and unchanged-screen comparison use the full JPEG even if a slow write cut the stream budget. This removes repeated scaling from the decision path and prevents a change of background video quality from masquerading as new desktop content.
+
 ## P-038 · Bound the write by the oldest audio waiting for it
 
 Keep a single WebSocket writer and replace the unconditional 180 ms result cutoff with a 700 ms ceiling shortened by the capture time of the oldest waiting audio chunk. Raising every timeout would strand corrections, so hold that chunk at the head of the queue and reserve 90 ms of its 360 ms budget for audio upload. A silent result can no longer expire on a nonexistent audio deadline, and an interrupted write ends the connection without retransmission.

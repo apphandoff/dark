@@ -1,5 +1,11 @@
 # Failure ledger
 
+## P-038 · A slow result also changes the next decision's pixels
+
+The 11 saved web images were all 960 × 540. The old encoder nevertheless had a second failure path once uploads past 180 ms were allowed to complete. With the measured 80771-byte payload and a 253 ms upload, video_budget computes 41502 bytes. The old loop would shrink the next same-sized 960 × 540 result to a 688-pixel long edge and reduce JPEG quality from 79 to 61. This is a calculation from the old code, not an observed model failure. Require identical decision JPEGs under a 32000-byte stream budget and no stream budget, even for a periodic frame reused as a late result.
+
+Offline release check with a synthetic Windows memory bitmap produced identical 960 × 540 decision JPEGs of 294959 bytes in both cases. The 32000-byte background target produced 34831 bytes at the existing 360-pixel minimum. The stream target is a soft limit. No screen capture or inference was used. The live gate remains open.
+
 ## P-038 · The chapter arrived but its result upload was cut off
 
 [Window 2 web](results/basic-benchmark-1/window2-web/live/events.jsonl) used 6075 + 6139 + 6749 + 6357 + 6771 = 32091 prompt tokens. The last scroll took 365 µs. Hand completion to receipt preparation took 223 ms by the runtime clock. Frame 11 contained 80771 JPEG bytes. The [disconnect](results/basic-benchmark-1/window2-web/runtime.log) said “Result view exceeded speech budget” with zero microphone packets. The writer charged preparation, tool acknowledgment and image upload to one unconditional 180 ms speech timer. The exact blocked duration was unrecorded. One failure on this run.
