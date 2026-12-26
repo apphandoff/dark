@@ -24,7 +24,6 @@ use windows_sys::{
 };
 
 pub const MARK: usize = 0x4441524b;
-pub static LAST_DOWN: Mutex<Option<(std::time::Instant, [i32; 2])>> = Mutex::new(None);
 pub struct State {
     epoch: AtomicU64,
     paused: AtomicU64,
@@ -117,34 +116,6 @@ impl State {
         );
         Ok([p.x, p.y])
     }
-    pub fn park(&self, epoch: u64) -> Result<()> {
-        if crate::config::scoped() {
-            return self.check(epoch);
-        }
-        self.issue(epoch, |input| {
-            if input.buttons != 0 || !input.keys.is_empty() {
-                return Ok(());
-            }
-            let Some(home) = input.parked.take() else {
-                return Ok(());
-            };
-            let actual = crate::desktop::cursor()?;
-            let point = [actual.x, actual.y];
-            if self.overlay.tip() != Some(point)
-                || point == home
-                || !crate::config::area().contains(home[0], home[1])
-            {
-                return Ok(());
-            }
-            crate::config::check_scope()?;
-            input.move_to(home[0], home[1])?;
-            let restored = crate::desktop::cursor()?;
-            crate::config::trace(
-                "returnPointer",
-                &serde_json::json!({"svg":point,"saved":home,"actual":[restored.x,restored.y]}),
-            )
-        })
-    }
     pub fn dragging(&self, epoch: u64) -> Result<bool> {
         let lock = self.input.lock().unwrap();
         ensure!(epoch == self.epoch(), "Control returned to you");
@@ -155,21 +126,11 @@ impl State {
             let down = input.buttons != 0;
             ensure!(!down || target.is_none(), "Held contact needs a path");
             crate::config::check_scope()?;
-            let scoped = crate::config::scoped();
-            let here = if scoped {
-                self.overlay.tip()
-            } else {
-                let p = crate::desktop::cursor()?;
-                let actual = [p.x, p.y];
-                input.parked.get_or_insert(actual);
-                Some(actual)
-            };
+            let here = self.overlay.tip();
             let point = target
-                .or_else(|| self.overlay.tip())
                 .or(here)
                 .unwrap_or_else(|| crate::config::area().point(500, 500));
-            if Some(point) != here {
-                ensure!(!down, "Held contact moved");
+            if !down {
                 input.move_to(point[0], point[1])?;
             }
             self.overlay.pointer(Some(point), down, false);
@@ -185,7 +146,6 @@ impl State {
         })
     }
     fn reset(&self, input: &mut Input) -> Result<()> {
-        input.parked = None;
         self.overlay.pointer(None, false, false);
         self.overlay.acting(false);
         let result = input.release();
@@ -227,6 +187,7 @@ impl State {
         *self.last_takeover.lock().unwrap() = Some(tokio::time::Instant::now());
         self.release_old();
         if self.stop_on_takeover {
+            crate::config::stop_trace_input();
             self.quit.notify_one();
         }
     }
@@ -273,12 +234,6 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let event = &*(l as *const MSLLHOOKSTRUCT);
-            if event.dwExtraInfo == MARK
-                && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
-            {
-                *LAST_DOWN.lock().unwrap() =
-                    Some((std::time::Instant::now(), [event.pt.x, event.pt.y]));
-            }
             if event.flags & LLMHF_INJECTED == 0
                 && event.dwExtraInfo != MARK
                 && trial_stop(
@@ -299,10 +254,7 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let event = &*(l as *const KBDLLHOOKSTRUCT);
-            if event.flags & (LLKHF_INJECTED | LLKHF_UP) == 0
-                && event.dwExtraInfo != MARK
-                && !crate::config::trial_clicks()
-            {
+            if event.flags & (LLKHF_INJECTED | LLKHF_UP) == 0 && event.dwExtraInfo != MARK {
                 interrupt();
             }
         }
@@ -393,7 +345,8 @@ impl Escape {
                 }
                 _ => return,
             }
-            if virtual_hid && trial_stop(msg.time, click) {
+            if virtual_hid && (raw.header.dwType == RIM_TYPEKEYBOARD || trial_stop(msg.time, click))
+            {
                 ctl.takeover();
             }
         }

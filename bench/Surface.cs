@@ -48,6 +48,7 @@ class Surface:Form{
        Shown+=delegate{ActivateSurface();Text="Ready";};
        return;
     }
+    Height=Math.Min(840,Screen.PrimaryScreen.WorkingArea.Bottom-Top);
     if(url=="draft"){
        var draft=new RichTextBox{Dock=DockStyle.Fill,Font=new Font("Segoe UI",23),BorderStyle=BorderStyle.None,DetectUrls=false,Text="Workshop agenda\n\nMonday  10 am\n\nVenue   North Hall\n\nBudget   4500\n\nGuest speaker   Rina Das\n\nBring a sketchbook"};
        Padding=new Padding(210,165,140,80);Controls.Add(draft);

@@ -60,7 +60,10 @@ try{
  if($app -and !$app.HasExited){$null=$app.CloseMainWindow();if(!$app.WaitForExit(1200)){$app.Kill()}}
  if($start){
     "launch_ms=$start exit=$($dark.ExitCode) elapsed_ms=$elapsed physical_samples=$([Scope]::physicalSamples) physical_changes=$([Scope]::physicalChanges) width=$Width page=$Page" | Set-Content (Join-Path $dir 'run.txt')
-    Get-Content "$env:LOCALAPPDATA\dark\dark.log" | Where-Object {$_ -match '^(\d+) ' -and [long]$Matches[1] -ge $start} | Set-Content -Encoding UTF8 (Join-Path $dir 'runtime.log')
+    $trace=Join-Path $dir 'live\events.jsonl'
+    if(Test-Path -LiteralPath $trace){
+      Get-Content -LiteralPath $trace | ConvertFrom-Json | Where-Object event -eq runtime | Select-Object -ExpandProperty data | Set-Content -Encoding UTF8 (Join-Path $dir 'runtime.log')
+    }
  }
 }
 Get-Content "$dir\run.txt","$dir\runtime.log" | Select-Object -Last 22

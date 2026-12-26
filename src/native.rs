@@ -1,5 +1,5 @@
 use crate::{control::MARK, desktop, hid::Device};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use std::{cell::Cell, time::Instant};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
@@ -27,7 +27,8 @@ fn sent(msg: u32) {
         WM_MOUSEMOVE => {
             t.moved.get_or_insert(now);
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK
+        | WM_MBUTTONDBLCLK => {
             t.pressed.get_or_insert(now);
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
@@ -57,13 +58,14 @@ fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
 fn virtual_key(s: &str) -> Result<u16> {
     let s = s.trim().replace(' ', "").to_ascii_uppercase();
     let v = match s.as_str() {
-        "CTRL" | "CONTROL" | "CTRL_L" | "CTRL_R" | "CONTROL_L" | "CONTROL_R" => if s.ends_with("_R") { VK_RCONTROL } else { VK_LCONTROL },
-        "SHIFT" | "SHIFT_L" | "SHIFT_R" => if s.ends_with("_R") { VK_RSHIFT } else { VK_LSHIFT },
-        "ALT" | "ALT_L" | "ALT_R" => if s.ends_with("_R") { VK_RMENU } else { VK_LMENU },
-        "WINDOWS" | "WIN" | "SUPER_L" | "SUPER_R" | "META_L" | "META_R" => if s.ends_with("_R") { VK_RWIN } else { VK_LWIN },
+        "CTRL" | "CONTROL" | "CONTROL_L" | "CONTROL_R" | "CTRL_L" | "CTRL_R" => VK_CONTROL,
+        "SHIFT" | "SHIFT_L" | "SHIFT_R" => VK_SHIFT,
+        "ALT" | "ALT_L" | "ALT_R" => VK_MENU,
+        "WINDOWS" | "WIN" | "SUPER" | "META" | "SUPER_L" | "META_L" | "WIN_L" => VK_LWIN,
+        "SUPER_R" | "META_R" | "WIN_R" => VK_RWIN,
         "ENTER" | "RETURN" => VK_RETURN,
         "TAB" => VK_TAB,
-        "BACK" | "BACKSPACE" => VK_BACK,
+        "BACK" | "BACKSPACE" | "BACK_SPACE" => VK_BACK,
         "DELETE" | "DEL" => VK_DELETE,
         "ESC" | "ESCAPE" => VK_ESCAPE,
         "HOME" => VK_HOME,
@@ -72,8 +74,8 @@ fn virtual_key(s: &str) -> Result<u16> {
         "RIGHT" => VK_RIGHT,
         "UP" => VK_UP,
         "DOWN" => VK_DOWN,
-        "PGDN" | "PAGEDOWN" => VK_NEXT,
-        "PGUP" | "PAGEUP" => VK_PRIOR,
+        "PGDN" | "PAGEDOWN" | "PAGE_DOWN" => VK_NEXT,
+        "PGUP" | "PAGEUP" | "PAGE_UP" => VK_PRIOR,
         "SPACE" => VK_SPACE,
         "INSERT" => VK_INSERT,
         "PLUS" | "ADD" => VK_ADD,
@@ -126,12 +128,17 @@ fn vk_input(code: u16, up: bool) -> INPUT {
             | VK_INSERT
             | VK_DELETE
             | VK_LWIN
+            | VK_RWIN
     );
     key(
         code,
         0,
         (if up { KEYEVENTF_KEYUP } else { 0 }) | (if ext { KEYEVENTF_EXTENDEDKEY } else { 0 }),
     )
+}
+static SHARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn shared_events() -> usize {
+    SHARED.load(std::sync::atomic::Ordering::Relaxed)
 }
 fn pointer(flags: u32, x: i32, y: i32, data: u32) -> INPUT {
     INPUT {
@@ -159,10 +166,10 @@ pub struct Input {
     pub hid: Option<Device>,
     pub keys: Vec<u16>,
     pub buttons: u8,
-    pub parked: Option<[i32; 2]>,
     hid_mouse: bool,
     point: Option<[i32; 2]>,
-    target: Option<isize>,
+    shared: Option<[i32; 2]>,
+    target: Option<desktop::Owner>,
 }
 
 impl Input {
@@ -177,11 +184,7 @@ impl Input {
             "input",
             format!(
                 "mouse={} keys={} Unicode=SendInput",
-                if crate::prompt::enabled() {
-                    "window-messages"
-                } else {
-                    route(hid_mouse)
-                },
+                "window-messages",
                 route(hid.as_ref().is_some_and(|d| d.has_keyboard))
             ),
         );
@@ -189,9 +192,9 @@ impl Input {
             hid,
             keys: Vec::new(),
             buttons: 0,
-            parked: None,
             hid_mouse,
             point: None,
+            shared: None,
             target: None,
         }
     }
@@ -201,40 +204,90 @@ impl Input {
         let release = matches!(msg, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP);
         let mut p = POINT { x, y };
         unsafe {
-            let under = if release { std::ptr::null_mut() } else {
-                if crate::config::scoped() {
-                    crate::config::check_scope()?;
-                    ensure!(crate::config::area().contains(x, y), "Point outside trial window");
+            if !release {
+                crate::config::check_scope()?;
+                ensure!(crate::config::area().contains(x, y), "Outside input window");
+            }
+            let target = if let Some(held) = self.target {
+                if desktop::Owner::of(held.hwnd) != Some(held) {
+                    self.target = None;
+                    self.buttons = 0;
+                    self.point = None;
+                    bail!("Mouse target closed");
                 }
-                WindowFromPoint(p)
+                held
+            } else {
+                desktop::Owner::of(WindowFromPoint(p) as isize)
+                    .ok_or_else(|| anyhow::anyhow!("No window at aim"))?
             };
-            let hit = self.target.map_or(under, |target| {
-                let target = target as _;
-                if desktop::Owner::of(target as isize).is_some() { target } else { std::ptr::null_mut() }
-            });
-            ensure!(!hit.is_null(), "No target window under point");
-            let root = desktop::Owner::of(GetAncestor(hit, GA_ROOT) as isize).context("Missing input window")?;
-            if let Some(scoped) = crate::config::window() { ensure!(root == scoped, "Point covered by a foreign window"); }
-            if wheel == 0 { desktop::check(ScreenToClient(hit, &mut p), "Mouse coordinates")?; }
+            let hit = target.hwnd as _;
+            let root = desktop::Owner::of(GetAncestor(hit, GA_ROOT) as isize)
+                .ok_or_else(|| anyhow::anyhow!("Mouse window closed"))?;
+            if let Some(scope) = crate::config::window() {
+                ensure!(root == scope, "Point outside trial window");
+            }
+            if wheel == 0 {
+                desktop::check(ScreenToClient(hit, &mut p), "Mouse coordinates")?;
+                if self.target.is_none() && msg == WM_MOUSEMOVE && !crate::config::scoped() {
+                    let mut r = windows_sys::Win32::Foundation::RECT::default();
+                    desktop::check(GetClientRect(hit, &mut r), "Window client area")?;
+                    if p.x < 0 || p.y < 0 || p.x >= r.right || p.y >= r.bottom {
+                        return self.shared_move(point);
+                    }
+                }
+            }
             let flags = (buttons as usize & 3)
                 | ((buttons as usize & 4) << 2)
-                | (usize::from(self.keys.iter().any(|k| matches!(*k, VK_SHIFT | VK_LSHIFT | VK_RSHIFT))) << 2)
-                | (usize::from(self.keys.iter().any(|k| matches!(*k, VK_CONTROL | VK_LCONTROL | VK_RCONTROL))) << 3);
+                | (usize::from(self.keys.contains(&VK_SHIFT)) << 2)
+                | (usize::from(self.keys.contains(&VK_CONTROL)) << 3);
             let wp = flags | (((wheel as i16 * 120) as u16 as usize) << 16);
             let lp = (p.x as u16 as isize) | ((p.y as u16 as isize) << 16);
-            desktop::check(PostMessageW(hit, msg, wp, lp), "Window mouse input")?;
-            crate::config::set_keyboard_target(hit as isize)?;
+            if PostMessageW(hit, msg, wp, lp) == 0 {
+                let err = std::io::Error::last_os_error();
+                if msg == WM_MOUSEMOVE
+                    && self.buttons == 0
+                    && !crate::config::scoped()
+                    && err.raw_os_error() != Some(5)
+                    && err.raw_os_error() != Some(1400)
+                {
+                    return self.shared_move(point);
+                }
+                bail!("Window mouse input: {err}");
+            }
             sent(msg);
-            crate::config::posted(msg, point, buttons);
-            if buttons & !self.buttons != 0 { *crate::control::LAST_DOWN.lock().unwrap() = Some((std::time::Instant::now(), point)); }
+            if crate::config::scoped() {
+                crate::config::posted(msg, point, buttons);
+            }
+            if buttons & !self.buttons != 0 {
+                crate::config::set_keyboard_target(root, target);
+            }
+            self.shared = None;
             self.point = Some(point);
-            self.target = (buttons != 0).then_some(hit as isize);
+            self.target = (buttons != 0).then_some(target);
             self.buttons = buttons;
             Ok(())
         }
     }
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
-        if let Ok(()) = self.window_mouse([x, y], WM_MOUSEMOVE, self.buttons, 0) { return Ok(()); }
+        if self.buttons != 0 && self.target.is_none() {
+            return self.shared_move([x, y]);
+        }
+        self.window_mouse([x, y], WM_MOUSEMOVE, self.buttons, 0)
+    }
+    fn shared_move(&mut self, [x, y]: [i32; 2]) -> Result<()> {
+        ensure!(
+            !crate::config::scoped() && self.target.is_none(),
+            "Shared mouse unavailable"
+        );
+        if self.shared.is_none() {
+            crate::config::log(
+                "pointer",
+                "Using shared cursor for non-client or unsupported window",
+            );
+        }
+        self.point = None;
+        self.shared = None;
+        SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let area = desktop::virtual_screen();
         let (u, v) = area.absolute(x, y)?;
         if self.hid_mouse
@@ -253,6 +306,15 @@ impl Input {
             ))?;
         }
         sent(WM_MOUSEMOVE);
+        self.shared = Some([x, y]);
+        Ok(())
+    }
+    fn check_shared(&self) -> Result<()> {
+        let p = desktop::cursor()?;
+        ensure!(
+            !crate::config::scoped() && self.shared == Some([p.x, p.y]),
+            "Shared cursor not at intended point"
+        );
         Ok(())
     }
     pub fn button(&mut self, name: &str, mode: &str) -> Result<()> {
@@ -264,21 +326,28 @@ impl Input {
         };
         let held = self.buttons & bit != 0;
         ensure!(mode != "down" || !held, "Button already held");
-        let press = mode == "hold" || mode == "down";
+        let press = matches!(mode, "hold" | "down" | "double");
         if held == press {
             return Ok(());
         }
-        let point = self.point.ok_or_else(|| anyhow::anyhow!("No aimed position"))?;
-        let msg = match (bit, press) {
-            (1, true) => WM_LBUTTONDOWN,
-            (1, false) => WM_LBUTTONUP,
-            (2, true) => WM_RBUTTONDOWN,
-            (2, false) => WM_RBUTTONUP,
-            (_, true) => WM_MBUTTONDOWN,
-            (_, false) => WM_MBUTTONUP,
-        };
-        if let Ok(()) = self.window_mouse(point, msg, self.buttons ^ bit, 0) { return Ok(()); }
-        if crate::config::scoped() { bail!("Window input unavailable") }
+        if let Some(point) = self.point {
+            let msg = match (bit, press) {
+                (1, true) if mode == "double" => WM_LBUTTONDBLCLK,
+                (2, true) if mode == "double" => WM_RBUTTONDBLCLK,
+                (4, true) if mode == "double" => WM_MBUTTONDBLCLK,
+                (1, true) => WM_LBUTTONDOWN,
+                (1, false) => WM_LBUTTONUP,
+                (2, true) => WM_RBUTTONDOWN,
+                (2, false) => WM_RBUTTONUP,
+                (_, true) => WM_MBUTTONDOWN,
+                (_, false) => WM_MBUTTONUP,
+            };
+            return self.window_mouse(point, msg, self.buttons ^ bit, 0);
+        }
+        if press {
+            self.check_shared()?;
+        }
+        SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if press {
             let vk = match bit {
                 1 => VK_LBUTTON,
@@ -303,9 +372,20 @@ impl Input {
         Ok(())
     }
     pub fn scroll(&mut self, steps: i8, horizontal: bool) -> Result<()> {
-        let point = self.point.ok_or_else(|| anyhow::anyhow!("No scroll position"))?;
-        if let Ok(()) = self.window_mouse(point, if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL }, self.buttons, steps) { return Ok(()); }
-        if crate::config::scoped() { bail!("Window input unavailable") }
+        if let Some(point) = self.point {
+            return self.window_mouse(
+                point,
+                if horizontal {
+                    WM_MOUSEHWHEEL
+                } else {
+                    WM_MOUSEWHEEL
+                },
+                self.buttons,
+                steps,
+            );
+        }
+        self.check_shared()?;
+        SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !horizontal
             && self.hid_mouse
             && let Some(device) = &mut self.hid
@@ -332,7 +412,6 @@ impl Input {
         }
         let mut next = self.keys.clone();
         if down {
-            crate::config::prepare_keyboard()?;
             crate::config::check_keyboard()?;
             if crate::config::scoped() {
                 ensure!(
@@ -381,7 +460,6 @@ impl Input {
         self.chord(&parse_keys(names)?, mode)
     }
     pub fn type_char(&mut self, c: char, layout: HKL) -> Result<()> {
-        crate::config::prepare_keyboard()?;
         crate::config::check_keyboard()?;
         if matches!(c, '\r' | '\n' | '\t') {
             return self.chord(&[if c == '\t' { VK_TAB } else { VK_RETURN }], "press");
@@ -451,5 +529,24 @@ impl Input {
 impl Drop for Input {
     fn drop(&mut self) {
         let _ = self.release();
+    }
+}
+
+#[test]
+fn desktop_chord_aliases() {
+    for (key, code) in [
+        ("Control_L", VK_CONTROL),
+        ("Ctrl_R", VK_CONTROL),
+        ("Shift_L", VK_SHIFT),
+        ("Shift_R", VK_SHIFT),
+        ("Alt_L", VK_MENU),
+        ("Alt_R", VK_MENU),
+        ("Super_L", VK_LWIN),
+        ("Meta_R", VK_RWIN),
+    ] {
+        assert_eq!(
+            parse_keys(&format!("{key}+BackSpace")).unwrap(),
+            vec![code, VK_BACK]
+        );
     }
 }

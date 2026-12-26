@@ -169,11 +169,7 @@ impl Owner {
         Self::of(unsafe { GetForegroundWindow() } as isize)
     }
     pub fn current() -> Option<Self> {
-        if crate::config::trial_clicks() {
-            crate::config::window()
-        } else {
-            Self::foreground()
-        }
+        Self::foreground()
     }
     pub fn check(self, actual: Option<Self>) -> Result<()> {
         ensure!(Some(self) == actual, "Task window lost focus");

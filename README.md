@@ -6,11 +6,11 @@ Wait for **Listening** below the blue character. Dark starts the microphone afte
 
 Give one spoken request at a time. A request can be one gesture or a goal with several steps. For example, say “hover over that icon”, “hold the left button”, “move down a little”, then “release”. Or ask for a calculation and let dark choose the intermediate steps. Watch the actual app. The model can misread the screen.
 
-Gemini can group related inputs, request detail, or ask for another view. Dark returns a new image with each decision that needs one. It keeps streaming during actions. Each decision image carries a single view ID. Dark associates it with the current request and screen revision. A periodic video frame does not authorize a new action. Progress reports cannot authorize repeating an uncertain effect. A simple gesture can finish locally. A release alone bypasses a stale view. The foreground and geometry must still match before new contact. Dark follows distinct features across capture frames. A lost target in a moving click group is skipped. Literal strokes keep the chosen coordinates. A drag can follow a single visible guide between the model’s endpoints. Weak guides fall back to its supplied path. The hand compares grip pixels during movement with the post-action view. Feature motion and pointer motion are separate measurements. Neither proves success.
+Gemini can group related inputs, request detail, or ask for another view. Dark returns a new image with each decision that needs one. It keeps streaming during actions. Each decision image carries a single view ID. Dark associates it with the current request and screen revision. A periodic video frame does not authorize a new action. Progress reports cannot authorize repeating an uncertain effect. A simple gesture can finish locally. A release alone bypasses a stale view. The foreground and geometry must still match before new contact. Drags and strokes follow the supplied path. Dark checks the resulting screen after the batch.
 
 Dark shows a finished answer once. It discards the audio and keeps partial transcriptions off the overlay. A model reply is a claim about the screen. Check the app itself. The **Feedback** pill briefly indicates a voluntary diagnostic report. Its text goes to the bounded log under **model-feedback**.
 
-After six seconds with no decision, dark can send one newer image if the screen changed after input, the foreground still matches and there are no holds. This retires the old view without repeating the input. Active output has a bounded extension. Interrupt with a correction or take over at any time.
+After six seconds with no decision, dark can send one newer image if the screen changed after input, the foreground still matches and there are no holds. This retires the old view without repeating the input. If Gemini starts speaking, dark can send one fresh image requesting a tool decision. It does not play the audio. Interrupt with a correction or take over at any time.
 
 - Move, click, scroll or press a physical key to take over. Dark cancels pending input and releases its holds.
 - Click the square in the pill or press Esc twice within 400 ms to exit.
@@ -19,13 +19,13 @@ After six seconds with no decision, dark can send one newer image if the screen 
 
 ## Windows input
 
-Untimed moves with a free pointer go directly to the selected point. Held moves, timed moves and strokes follow a path. When a tracked target disappears, dark skips independent lost clicks and stops dependent actions for a new view.
+Untimed moves with a free pointer go directly to the selected point. Held moves, timed moves and strokes follow a path. A moving target can leave the requested point before contact.
 
 In the step log, `rx_pointer_us` and `rx_down_us` count microseconds from receipt of a complete tool message to the first successful native pointer submission and first press in that step. A missing edge has no timing. Later steps include earlier work in the same batch. These numbers exclude Gemini computation, transit to dark, application handling and display refresh.
 
-Dark uses tagged SendInput events without a driver. An existing compatible VMulti device enables absolute mouse HID reports on a single display and keyboard reports if supported. Multi-display mouse input, horizontal scrolling and Unicode injection use Windows events. Dark installs no driver. Windows can block input into elevated apps or secure desktops.
+The SVG tip directs mouse messages to the window under it. During a drag the original child window keeps receiving motion and release. Non-client areas and some rejected messages can fall back to the shared Windows pointer in production. A posted message alone does not confirm that the app handled it.
 
-The supplied SVG follows the physical input point. Mouse contact and keyboard focus are shared with you on both routes. Windows may also show the foreground app’s native cursor. Dark leaves system cursor settings alone.
+Keyboard focus is shared. An explicit click can activate another window. Physical keys interrupt dark. Keyboard input and shared-pointer fallback use tagged SendInput or an existing compatible VMulti device. Dark installs no driver. Windows can block input into elevated apps or secure desktops.
 
 ## Build
 
@@ -37,6 +37,6 @@ Set **DARK_MIC=pipe** only for the child process. One local writer supplies head
 
 ## Single text session
 
-The isolated trial launcher in **bench/run.ps1** uses a disposable window and sends one lowercase instruction with its initial image. It sets DARK_TEXT, DARK_TRACE, DARK_TRACE_PID and DARK_TRACE_HWND together. Windows Graphics Capture targets that one window with no desktop fallback. A scoped SVG pointer sends mouse messages to the target child without moving the physical pointer. Application support varies. Keyboard input still requires foreground focus. Five quick physical clicks take over in this test setup. Double Esc and Stop also work.
+The isolated trial launcher in **bench/run.ps1** uses a disposable window and sends one lowercase instruction with its initial image. It sets DARK_TEXT, DARK_TRACE, DARK_TRACE_PID and DARK_TRACE_HWND together. Windows Graphics Capture targets that one window with no desktop fallback. A scoped SVG pointer sends mouse messages to the target child without moving the physical pointer. Application support varies. Keyboard input still requires foreground focus. A physical key or five quick mouse clicks take over during trials. Leaving the trial foreground stops the scoped run. Double Esc and Stop also work.
 
 The trial stores instruction text, window images, raw calls, timings and model reports locally in the selected results directory. **live/feedback.png**, when present, is the first settled feedback panel and stop button from the production drawing buffers. The trial discards audio and distinguishes model narration, engineer feedback and final display. It checks reported prompt counts before continuation and stops before the next estimate crosses 65,000. This local estimate cannot check billing or account-wide rate limits. No microphone, playback or reconnect is used.

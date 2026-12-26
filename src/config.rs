@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
+    cell::Cell,
     fs,
-    sync::{Mutex, OnceLock},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
@@ -72,7 +72,16 @@ pub fn keys(dir: &Path) -> Result<Vec<Key>> {
 static SECRETS: std::sync::OnceLock<Vec<Key>> = std::sync::OnceLock::new();
 
 use crate::desktop::{Area, Owner};
-use windows_sys::Win32::{Foundation::HWND, System::Threading::{AttachThreadInput, GetCurrentThreadId}, UI::{Input::KeyboardAndMouse::{SetActiveWindow, SetFocus}, WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow}}};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::Threading::{AttachThreadInput, GetCurrentThreadId},
+    UI::{
+        Input::KeyboardAndMouse::SetFocus,
+        WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetWindowThreadProcessId, IsChild, SetForegroundWindow,
+        },
+    },
+};
 static TRACE: std::sync::OnceLock<(PathBuf, Owner, Area)> = std::sync::OnceLock::new();
 static TRACE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static EVENTS: std::sync::OnceLock<std::sync::Mutex<(BufWriter<fs::File>, usize)>> =
@@ -104,11 +113,16 @@ pub fn start_trace() -> Result<()> {
     check_scope()
 }
 
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn stop_trace_input() {
+    STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 pub fn check_scope() -> Result<()> {
     if let Some((_, owner, area)) = TRACE.get() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
         ensure!(
-            Owner::of(owner.hwnd) == Some(*owner)
+            !STOPPED.load(std::sync::atomic::Ordering::SeqCst)
+                && Owner::of(owner.hwnd) == Some(*owner)
                 && Some(*owner) == Owner::current()
                 && owner.bounds()? == *area
                 && unsafe {
@@ -131,20 +145,28 @@ pub fn area() -> Area {
         .map_or_else(crate::desktop::virtual_screen, |(_, _, a)| *a)
 }
 
-static KEYBOARD_TARGET: OnceLock<Mutex<Option<(Owner, isize)>>> = OnceLock::new();
-
+thread_local! {
+    static KEYBOARD_TARGET:Cell<Option<(Owner,Option<Owner>)>>=const { Cell::new(None) };
+}
 pub fn begin_batch(owner: Option<Owner>) {
-    let state = KEYBOARD_TARGET.get_or_init(|| Mutex::new(None));
-    *state.lock().unwrap() = owner.map(|root| (root, root.hwnd));
+    KEYBOARD_TARGET.set(owner.map(|root| (root, None)));
+}
+pub fn set_keyboard_target(root: Owner, target: Owner) {
+    KEYBOARD_TARGET.set(Some((root, Some(target))));
 }
 
-pub fn set_keyboard_target(hwnd: isize) -> Result<()> {
-    let root = Owner::of(hwnd).context("Keyboard target unavailable")?;
-    if let Some(scoped) = window() {
-        ensure!(root == scoped, "Keyboard target left the scoped window");
+pub fn finish_click(previous: Owner) -> Result<Owner> {
+    let Some((root, Some(_))) = KEYBOARD_TARGET.get() else {
+        return Ok(previous);
+    };
+    if root == previous {
+        return Ok(previous);
     }
-    *KEYBOARD_TARGET.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((root, hwnd));
-    Ok(())
+    ensure!(
+        !scoped() && Owner::current().is_some_and(|w| w == previous || w == root),
+        "Foreground changed during click"
+    );
+    focus_keyboard(true)
 }
 
 pub fn window() -> Option<Owner> {
@@ -152,26 +174,68 @@ pub fn window() -> Option<Owner> {
 }
 
 pub fn prepare_keyboard() -> Result<Owner> {
+    focus_keyboard(false)
+}
+
+fn focus_keyboard(activate: bool) -> Result<Owner> {
     check_scope()?;
-    let state = KEYBOARD_TARGET.get_or_init(|| Mutex::new(None));
-    let (root, target) = state.lock().unwrap().as_ref().copied()
-        .or_else(|| window().map(|owner| (owner, owner.hwnd)))
-        .or_else(|| Owner::foreground().map(|owner| (owner, owner.hwnd)))
-        .context("No keyboard target")?;
-    ensure!(Owner::of(root.hwnd) == Some(root), "Keyboard target closed");
-    ensure!(unsafe { IsWindow(target as HWND) } != 0, "Keyboard target closed");
-    if let Some(scoped) = window() { ensure!(root == scoped, "Keyboard target left the scoped window"); }
-    let current = unsafe { GetForegroundWindow() } as isize;
-    if current != root.hwnd {
-        let from = unsafe { GetWindowThreadProcessId(current as HWND, std::ptr::null_mut()) };
-        let to = unsafe { GetWindowThreadProcessId(root.hwnd as HWND, std::ptr::null_mut()) };
-        let attached = from != 0 && to != 0 && from != to && unsafe { AttachThreadInput(GetCurrentThreadId(), to, 1) } != 0;
-        let focused = unsafe { SetForegroundWindow(root.hwnd as HWND) } != 0;
-        if attached { unsafe { AttachThreadInput(GetCurrentThreadId(), to, 0); } }
-        ensure!(focused, "Keyboard focus denied");
+    let (root, child) = KEYBOARD_TARGET.get().context("No keyboard target")?;
+    ensure!(
+        Owner::of(root.hwnd) == Some(root) && window().is_none_or(|w| w == root),
+        "Keyboard target closed"
+    );
+    ensure!(
+        activate || Owner::current() == Some(root),
+        "Keyboard target is no longer foreground"
+    );
+    let target = child.unwrap_or(root);
+    let h = target.hwnd as HWND;
+    ensure!(
+        Owner::of(target.hwnd) == Some(target)
+            && unsafe { GetAncestor(h, GA_ROOT) } as isize == root.hwnd,
+        "Keyboard target changed"
+    );
+    let ready = || {
+        let (fg, focus) = crate::desktop::focus();
+        fg as isize == root.hwnd
+            && !focus.is_null()
+            && unsafe { GetAncestor(focus, GA_ROOT) } as isize == root.hwnd
+            && (target == root || h == focus || unsafe { IsChild(h, focus) } != 0)
+    };
+    if ready() {
+        return Ok(root);
     }
-    unsafe { SetActiveWindow(root.hwnd as HWND); SetFocus(target as HWND); }
-    ensure!(Owner::foreground() == Some(root), "Keyboard focus belongs to another window");
+    unsafe {
+        let thread = GetCurrentThreadId();
+        let gui = GetWindowThreadProcessId(h, std::ptr::null_mut());
+        let foreground = GetWindowThreadProcessId(
+            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow(),
+            std::ptr::null_mut(),
+        );
+        let joined = activate
+            && foreground != 0
+            && foreground != gui
+            && foreground != thread
+            && AttachThreadInput(thread, foreground, 1) != 0;
+        let attached = thread != gui && AttachThreadInput(thread, gui, 1) != 0;
+        if activate && Owner::foreground() != Some(root) {
+            SetForegroundWindow(root.hwnd as HWND);
+        }
+        if Owner::foreground() == Some(root) && !ready() {
+            SetFocus(h);
+        }
+        if attached {
+            AttachThreadInput(thread, gui, 0);
+        }
+        if joined {
+            AttachThreadInput(thread, foreground, 0);
+        }
+        trace(
+            "keyboardFocus",
+            &serde_json::json!({"attached":attached,"joined":joined,"foreground":Owner::foreground()==Some(root),"focused":ready()}),
+        )?;
+    }
+    ensure!(ready(), "Keyboard focus denied");
     Ok(root)
 }
 
@@ -190,39 +254,6 @@ pub fn still(name: &str, scene: &crate::desktop::Scene) -> Result<()> {
     Ok(())
 }
 
-pub fn contact(crop: crate::desktop::Scene, tip: [i32; 2], age: u128) -> Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let Some((dir, _, _)) = TRACE.get() else {
-        return Ok(());
-    };
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    if n >= 100 {
-        return Ok(());
-    }
-    let name = format!("contact-{n:02}.png");
-    trace(
-        "contactPixels",
-        &serde_json::json!({"tip":tip,"ageUs":age,"file":name}),
-    )?;
-    let path = dir.join(name);
-    tokio::task::spawn_blocking(move || {
-        let mut rgb = Vec::with_capacity(crop.pixels.len() * 3);
-        for [b, g, r, _] in crop.pixels {
-            rgb.extend_from_slice(&[r, g, b]);
-        }
-        if let Err(e) = image::save_buffer(
-            path,
-            &rgb,
-            crop.area.w as u32,
-            crop.area.h as u32,
-            image::ColorType::Rgb8,
-        ) {
-            log("trace", e)
-        }
-    });
-    Ok(())
-}
 pub fn scoped() -> bool {
     TRACE.get().is_some()
 }
@@ -244,6 +275,10 @@ pub fn save_pointer() -> Result<()> {
     let Some((dir, _, _)) = TRACE.get() else {
         return Ok(());
     };
+    trace(
+        "pointerRoutes",
+        &serde_json::json!({"sharedEvents":crate::native::shared_events(),"postedEvents":POSTED.lock().unwrap().len()}),
+    )?;
     let mut csv = std::io::BufWriter::new(std::fs::File::create(dir.join("posted.csv"))?);
     writeln!(csv, "unix_us,x,y,buttons,message")?;
     for (us, x, y, b, m) in std::mem::take(&mut *POSTED.lock().unwrap()) {
@@ -369,6 +404,9 @@ pub fn log(subsystem: &str, detail: impl std::fmt::Display) {
         "{time} {subsystem} {}\n",
         clean.chars().take(640).collect::<String>()
     );
+    if scoped() {
+        let _ = trace("runtime", &serde_json::json!(line.trim()));
+    }
     let Ok(mut sink) = LOG.lock() else { return };
     if sink.is_none() {
         let Some(home) = std::env::var_os("LOCALAPPDATA") else {
