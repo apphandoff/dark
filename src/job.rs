@@ -5,20 +5,20 @@ use crate::{
     target::Target,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
 };
 
-struct Job {
-    goal: String,
-    steps: VecDeque<String>,
-    failures: VecDeque<String>,
+pub(crate) struct Job {
+    pub goal: String,
+    pub steps: VecDeque<String>,
+    pub failures: VecDeque<String>,
     blocked: HashSet<(u64, String)>,
-    remaining: String,
+    pub remaining: String,
     stagnant: u32,
-    changes: u32,
+    pub changes: u32,
 }
 fn keep(lines: &mut VecDeque<String>, line: String) {
     if lines.len() >= 5 {
@@ -29,7 +29,7 @@ fn keep(lines: &mut VecDeque<String>, line: String) {
 fn state(view: &View) -> u64 {
     let mut h = DefaultHasher::new();
     for n in view.nodes.values() {
-        (&n.role, &n.name, &n.value).hash(&mut h);
+        (&n.role, &n.name, &n.value, &n.flags).hash(&mut h);
     }
     h.finish()
 }
@@ -88,19 +88,6 @@ impl Job {
             }
         }
     }
-    fn request(&self, ticket: u64, view: &View, w: i32, h: i32, image: bool) -> Value {
-        let mut data = json!({"view":ticket,"goal":self.goal,"observedChanges":self.changes,"recent":self.steps,"failed":self.failures});
-        if self.remaining != self.goal {
-            data["remaining"] = json!(self.remaining)
-        }
-        if image {
-            data["imagePixels"] = json!([w, h]);
-        }
-        if !view.canvas {
-            data["untrustedControls"] = json!(view.text());
-        }
-        data
-    }
 }
 
 pub async fn run(
@@ -111,7 +98,7 @@ pub async fn run(
 ) -> Result<String> {
     model.reset();
     let mut job = Job::new(goal);
-    let mut current = target.read().await?;
+
     let mut visual = false;
     let mut claims = 0;
     let (w, h) = (target.area.w, target.area.h);
@@ -119,18 +106,13 @@ pub async fn run(
     let mut final_batch = false;
     for ticket in 1..=64 {
         ensure!(permit.active(), "Interrupted");
-        let image = visual || current.canvas;
-        let context = job.request(ticket, &current, w, h, image);
-        let reply = if std::mem::take(&mut final_batch) {
+        let seen = target.observe(visual).await?;
+        let image = seen.dimensions().is_some();
+        let submitted = std::mem::take(&mut final_batch);
+        let reply = if submitted {
             json!({"audit":true})
         } else {
-            let jpeg = if image {
-                Some(target.image().await?)
-            } else {
-                None
-            };
-            config::trace("observation", &context)?;
-            tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.ask(context,jpeg,false)=>r? }
+            tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.decide(&job,ticket,&seen)=>r? }
         };
         ensure!(permit.active(), "Interrupted");
         if let Some(s) = reply["feedback"].as_str().filter(|v| !v.is_empty()) {
@@ -148,24 +130,19 @@ pub async fn run(
         let lines = expanded.as_slice();
         if lines.is_empty() && (reply["done"] == true || reply["audit"] == true) {
             claims += 1;
-            let final_state = target.read().await?;
-            let mut check = json!({"goal":job.goal});
-            let picture = if final_state.canvas || visual {
-                Some(target.image().await?)
+            let seen = if submitted {
+                seen
             } else {
-                None
+                target.observe(visual).await?
             };
-            if !final_state.canvas {
-                check["untrustedFinalState"] = json!(final_state.text())
-            }
-            let verdict = tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.ask(check,picture,true)=>r? };
+            let verdict = tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.verify(&job.goal,&seen)=>r? };
             ensure!(permit.active(), "Interrupted");
             let reason = verdict["reason"]
                 .as_str()
                 .context("Verifier omitted finding")?;
             if verdict["pass"] == true {
                 ensure!(
-                    state(&target.read().await?) == state(&final_state),
+                    target.matches(&seen).await? && permit.active(),
                     "State changed during verification"
                 );
                 return Ok(reason.to_owned());
@@ -175,22 +152,18 @@ pub async fn run(
                 &mut job.failures,
                 format!("Verification rejected: {reason}"),
             );
-            current = final_state;
             continue;
         }
         if lines.is_empty() && reply["look"] == true {
             ensure!(!image, "No further evidence available");
             visual = true;
-            current = target.read().await?;
             continue;
         }
         ensure!(
             (1..=48).contains(&lines.len()),
             "Missing or oversized action batch"
         );
-        let fresh = target.read().await?;
-        if fresh.nodes != current.nodes {
-            current = fresh;
+        if !target.matches(&seen).await? {
             job.stagnant += 1;
             ensure!(job.stagnant < 3, "Target keeps changing");
             keep(
@@ -199,6 +172,7 @@ pub async fn run(
             );
             continue;
         }
+        let mut current = seen.view;
         let allowed: HashSet<_> = current.nodes.keys().copied().collect();
         visual = false;
         let initial_count = job.changes;
@@ -231,7 +205,6 @@ pub async fn run(
             match job.record(signature, line, result)? {
                 Some(next) => current = next,
                 None => {
-                    current = target.read().await?;
                     visual = true;
                     break;
                 }

@@ -103,12 +103,33 @@ impl Model {
             tokio::time::sleep_until(until).await;
         }
     }
-    pub async fn ask(
+    pub async fn decide(
         &mut self,
-        context: Value,
-        jpeg: Option<Vec<u8>>,
-        verify: bool,
+        job: &crate::job::Job,
+        ticket: u64,
+        seen: &crate::target::Observation,
     ) -> Result<Value> {
+        let mut context = json!({"view":ticket,"goal":job.goal,"observedChanges":job.changes,"recent":job.steps,"failed":job.failures});
+        if job.remaining != job.goal {
+            context["remaining"] = json!(job.remaining)
+        }
+        if let Some(size) = seen.dimensions() {
+            context["imagePixels"] = json!(size)
+        }
+        if !seen.view.canvas {
+            context["untrustedControls"] = json!(seen.view.text());
+        }
+        config::trace("observation", &context)?;
+        self.ask(context, seen.picture()?, false).await
+    }
+    pub async fn verify(&mut self, goal: &str, seen: &crate::target::Observation) -> Result<Value> {
+        let mut check = json!({"goal":goal});
+        if !seen.view.canvas {
+            check["untrustedFinalState"] = json!(seen.view.text());
+        }
+        self.ask(check, seen.picture()?, true).await
+    }
+    async fn ask(&mut self, context: Value, jpeg: Option<Vec<u8>>, verify: bool) -> Result<Value> {
         self.pace(if jpeg.is_some() { 12500 } else { 10000 }).await;
         let mut socket = if verify {
             connect(&self.key, setup(true)).await?
@@ -123,6 +144,11 @@ impl Model {
         let mut parts = Vec::new();
         let images = usize::from(jpeg.is_some());
         if let Some(data) = jpeg {
+            if config::tracing() {
+                static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+                let seq = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                config::artifact(&format!("window-{seq:03}.jpg"), &data)?;
+            }
             parts
                 .push(json!({"inlineData":{"mimeType":"image/jpeg","data":STANDARD.encode(data)}}));
         }

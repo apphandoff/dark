@@ -8,6 +8,7 @@ pub struct Node {
     pub role: String,
     pub name: String,
     pub value: String,
+    pub flags: String,
     pub point: Option<[i32; 2]>,
 }
 
@@ -64,7 +65,7 @@ impl View {
     pub fn text(&self) -> String {
         let mut s = String::new();
         for (id, n) in &self.nodes {
-            let line = format!("{id} {} {} {}\n", n.role, n.name, n.value);
+            let line = format!("{id} {} {} {}{}\n", n.role, n.name, n.value, n.flags);
             if s.len() + line.len() > 12000 {
                 s.push_str("[truncated]");
                 break;
@@ -150,6 +151,7 @@ mod tests {
             role: "edit".into(),
             name: "label".into(),
             value: "x".into(),
+            flags: String::new(),
             point: None,
         };
         let mut a = Action::parse(r#"{"op":"type","id":1,"text":"some words"}"#, 600, 400).unwrap();

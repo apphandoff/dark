@@ -5,15 +5,44 @@ use crate::{
     desktop::{Area, Owner},
     overlay::Overlay,
     surface::{Action, Node, Registry, View},
-    vision::Feed,
+    vision::{Feed, Sample},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::{Duration, Instant, timeout_at};
 
+fn semantic_delta(before: &View, next: &View, action: &Action) -> bool {
+    if before.nodes == next.nodes && before.canvas == next.canvas {
+        return false;
+    }
+    if action.op == "type"
+        && let (Some(id), Some(text)) = (action.id, action.text.as_deref())
+    {
+        let Some(updated) = next.nodes.get(&id) else {
+            return false;
+        };
+        return updated.value == text && before.nodes.get(&id).is_some_and(|n| n.value != text);
+    }
+    true
+}
+
 enum Route {
     Native(Access),
     Page(Browser),
+}
+pub struct Observation {
+    pub view: View,
+    frame: Option<Sample>,
+}
+impl Observation {
+    pub fn picture(&self) -> Result<Option<Vec<u8>>> {
+        self.frame.as_ref().map(Sample::jpeg).transpose()
+    }
+    pub fn dimensions(&self) -> Option<[i32; 2]> {
+        self.frame
+            .as_ref()
+            .map(|p| [p.image.area.w, p.image.area.h])
+    }
 }
 pub struct Target {
     owner: Owner,
@@ -22,7 +51,6 @@ pub struct Target {
     pub area: Area,
     feed: Feed,
     pub ui: Overlay,
-    sequence: u32,
 }
 impl Target {
     pub async fn open(owner: Owner, area: Area, url: Option<String>, ui: Overlay) -> Result<Self> {
@@ -37,7 +65,6 @@ impl Target {
             feed: Feed::start(owner, area),
             registry: Registry::default(),
             ui,
-            sequence: 0,
         })
     }
     pub async fn read(&mut self) -> Result<View> {
@@ -66,14 +93,29 @@ impl Target {
         }
         unreachable!()
     }
-    pub async fn image(&mut self) -> Result<Vec<u8>> {
+    pub async fn observe(&mut self, visual: bool) -> Result<Observation> {
+        let view = self.read().await?;
+        let frame = if visual || view.canvas {
+            Some(self.frame().await?)
+        } else {
+            None
+        };
+        Ok(Observation { view, frame })
+    }
+    async fn frame(&mut self) -> Result<Sample> {
         config::check_scope(self.owner, self.area)?;
         let now = Instant::now();
-        let frame = self.feed.fresh(now, now + Duration::from_secs(2)).await?;
-        let data = frame.jpeg()?;
-        self.sequence += 1;
-        config::artifact(&format!("window-{:03}.jpg", self.sequence), &data)?;
-        Ok(data)
+        self.feed.fresh(now, now + Duration::from_secs(2)).await
+    }
+    pub async fn matches(&mut self, seen: &Observation) -> Result<bool> {
+        let current = self.read().await?;
+        if current.canvas != seen.view.canvas || current.nodes != seen.view.nodes {
+            return Ok(false);
+        }
+        if let Some(ref prior) = seen.frame {
+            return Ok(!prior.changed(&self.frame().await?));
+        }
+        Ok(true)
     }
     async fn send(&mut self, a: &Action, node: Option<&Node>, cancel: &AtomicBool) -> Result<()> {
         config::check_scope(self.owner, self.area)?;
@@ -115,10 +157,11 @@ impl Target {
             let next = timeout_at(deadline, self.read())
                 .await
                 .context("Readback deadline")??;
-            let semantic = next.nodes != before.nodes;
+            let semantic = semantic_delta(before, &next, a);
             let mut pixels = false;
             if !semantic
                 && visual
+                && !(a.op == "type" && a.id.is_some())
                 && let Some(prev) = &old
             {
                 let end = deadline.min(Instant::now() + Duration::from_millis(100));
@@ -144,4 +187,37 @@ impl Target {
             }
         }
     }
+}
+
+#[test]
+fn focus_without_text_cannot_commit_an_entry() {
+    let mut registry = Registry::default();
+    let node = |v: &str| Node {
+        key: "a".into(),
+        role: "textbox".into(),
+        name: "draft".into(),
+        value: v.into(),
+        flags: "focused=true".into(),
+        point: Some([10, 10]),
+    };
+    let mut before = registry.update(vec![node("")], false);
+    before.nodes.get_mut(&1).unwrap().flags.clear();
+    let a = Action {
+        op: "type".into(),
+        id: Some(1),
+        text: Some("summer".into()),
+        ..Default::default()
+    };
+    for v in ["", "sum", "other"] {
+        assert!(!semantic_delta(
+            &before,
+            &registry.update(vec![node(v)], false),
+            &a
+        ));
+    }
+    assert!(semantic_delta(
+        &before,
+        &registry.update(vec![node("summer")], false),
+        &a
+    ));
 }

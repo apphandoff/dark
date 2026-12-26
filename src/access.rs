@@ -255,6 +255,7 @@ impl Access {
                     },
                     name: name.chars().take(240).collect(),
                     value,
+                    flags: String::new(),
                     point: Some(point),
                 });
             }

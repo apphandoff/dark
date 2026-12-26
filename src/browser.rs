@@ -508,26 +508,27 @@ fn read_nodes(
             continue;
         }
         seen.insert(name.to_owned());
-        let mut value = if attr("type").eq_ignore_ascii_case("password") {
+        let value: String = if attr("type").eq_ignore_ascii_case("password") {
             String::new()
         } else {
             item["value"]["value"]
                 .as_str()
                 .unwrap_or("")
                 .chars()
-                .take(200)
+                .take(4096)
                 .collect()
         };
+        let mut flags = String::new();
         for prop in [
             "checked", "selected", "pressed", "expanded", "focused", "disabled",
         ] {
             if let Some(v) = property(prop) {
-                if !value.is_empty() {
-                    value.push(' ')
+                if !flags.is_empty() || !value.is_empty() {
+                    flags.push(' ')
                 }
-                value.push_str(prop);
-                value.push('=');
-                value.push_str(
+                flags.push_str(prop);
+                flags.push('=');
+                flags.push_str(
                     v.as_str()
                         .unwrap_or(if v == true { "true" } else { "false" }),
                 );
@@ -539,6 +540,7 @@ fn read_nodes(
             role: role.into(),
             name: name.chars().take(160).collect(),
             value,
+            flags,
             point: (enabled && actionable).then_some(center),
         });
     }
@@ -590,7 +592,7 @@ mod tests {
         assert_eq!(before[0].value, "found");
         assert_eq!(before[0].point, Some([50, 20]));
         assert_eq!(before[1].name, "Blue section");
-        assert_eq!(before[1].value, "checked=true");
+        assert_eq!(before[1].flags, "checked=true");
         assert_eq!(before[1].key, inspect(&dom, 0).0[1].key);
         assert_ne!(before[1].key, inspect(&dom, 1).0[1].key);
         dom["documents"][0]["nodes"]["backendNodeId"][3] = json!(22);

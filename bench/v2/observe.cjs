@@ -221,8 +221,9 @@ function score(){
     }
     if(mode==='todo'){
       const read=JSON.parse(fs.readFileSync(file('readback.json'),'utf8'))
-      Object.assign(result,{correct:read.correct,transitions:read.transitions,repeats:read.repeats,actorAverage:result.actor/19})
-      result.eligible=result.agentCode===0&&result.foreground&&read.correct&&read.transitions>=19&&read.repeats===0&&result.actor>0&&result.actorAverage<=1500&&result.uncached<=2000*19&&result.verifierUsage&&result.images===0
+      const required=2*names.length+complete.length
+      Object.assign(result,{correct:read.correct,transitions:read.transitions,repeats:read.repeats,actorAverage:result.actor/required,average:result.uncached/required})
+      result.eligible=result.agentCode===0&&result.foreground&&maxDelta===0&&read.correct&&read.transitions>=required&&read.repeats===0&&result.actor>0&&result.average<=1500&&result.uncached<=2000*required&&result.verifierUsage&&result.images===0
     }
   }
   save('score.json',result)
