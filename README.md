@@ -1,42 +1,21 @@
-# dark 1.0
+# dark
 
-Run **dark.exe** on an interactive Windows x64 desktop. Keep **.env** beside it with your GEMINI_API_KEY, and leave DARK_MIC, DARK_TEXT and DARK_TRACE unset. Use a project with verified free access. Dark cannot check billing. Close sensitive windows first. All displays and live microphone audio go to Gemini 4 Live.
+Build with **.\build.ps1** on Windows x64 using stable Rust, the x86_64-pc-windows-msvc target and MSVC Build Tools. Run **.\build.ps1 check --locked** and **.\build.ps1 test --locked** for local checks.
 
-Wait for **Listening** below the blue character. Dark starts the microphone after sending a desktop image. A successful upload gives no confirmation that the model interpreted the frame. Audio streams at 16 kHz mono. Windows Graphics Capture supplies local motion samples. A continuous Live video stream sends up to one JPEG per second during replies, input and silence. A separate decision image accompanies each tool result that needs another choice. Only background video adapts to upload speed. Decision images retain their original size up to a 1280-pixel long edge. A requested close-up uses clean native pixels with an explicit desktop rectangle. Captions and controls are excluded. Dark discards model audio.
+Keep **.env** beside **dark.exe** with a GEMINI_API_KEY for a project with Gemini 4 Live access. Dark uses the first configured key and cannot check billing. Leave DARK_MIC, DARK_TEXT, DARK_TRACE and DARK_CDP_WS unset for normal use.
 
-Give one spoken request at a time. A request can be one gesture or a goal with several steps. For example, say “hover over that icon”, “hold the left button”, “move down a little”, then “release”. Or ask for a calculation and let dark choose the intermediate steps. Watch the actual app. The model can misread the screen.
+## Voice
 
-Gemini can group related inputs, request detail, or ask for another view. Dark returns a new image with each decision that needs one. It keeps streaming during actions. Each decision image carries a single view ID. Dark associates it with the current request and screen revision. A periodic video frame does not authorize a new action. Progress reports cannot authorize repeating an uncertain effect. A simple gesture can finish locally. A release alone bypasses a stale view. The foreground and geometry must still match before new contact. Drags and strokes follow the supplied path. Dark checks the resulting screen after the batch.
+Launch dark, wait for **Listening**, activate the window you want it to work in and speak one request. The foreground window at detected speech onset is the target for that job. Leave it open, visible and at the same size and position. Use a different window for your own work. Click Stop or press Esc twice within 400 ms to exit. A new speech onset cancels pending work. Check the application before retrying interrupted actions.
 
-Dark shows a finished answer once. It discards the audio and keeps partial transcriptions off the overlay. A model reply is a claim about the screen. Check the app itself. The **Feedback** pill briefly indicates a voluntary diagnostic report. Its text goes to the bounded log under **model-feedback**.
+The microphone streams to Gemini on a separate connection. Dark sends the task and the selected window’s accessibility data to the operator. It can send full window images when controls are missing, a visual surface dominates or an action fails. Avoid sensitive content. Model speech is discarded. An independent model session checks the final observation before dark reports completion. That check can make mistakes.
 
-After six seconds with no decision, dark can send one newer image if the screen changed after input, the foreground still matches and there are no holds. This retires the old view without repeating the input. If Gemini starts speaking, dark can send one fresh image requesting a tool decision. It does not play the audio. Interrupt with a correction or take over at any time.
+Normal Windows targets use UI Automation patterns and background window messages. Some controls reject background input. Dark stops on unresolved failures and has no system mouse or keyboard injection fallback. A target application can still change focus itself.
 
-- Move, click, scroll or press a physical key to take over. Dark cancels pending input and releases its holds.
-- Click the square in the pill or press Esc twice within 400 ms to exit.
-- After a disconnect, check the app and give a fresh instruction. Dark releases its holds and reconnects with backoff. It keeps available input transcripts or the original text instruction, model observations, open questions and possible contact in memory. Local target pixels help block repeats. Changed pixels alone cannot confirm the intended outcome. If the speech stream breaks, it discards the incomplete turn and waits for quiet on the new connection. Words the model never reported may need repeating. It tries to resume from an idle checkpoint. Starting physical input discards the checkpoint until a new idle one arrives. Dark never replays queued inputs. Authentication errors can advance to the next configured key. Quota or setup errors stop retries.
-- Check **%LOCALAPPDATA%\dark\dark.log** for handshake and setup timing, close codes, capture and upload timing, speech boundaries, tool calls, input routes, cursor positions, step durations and post-action frame numbers. The log omits audio, screenshots and typed text. Timestamps are Unix milliseconds. The log resets after about 128 KiB.
+## Isolated trials
 
-## Windows input
+Run **.\bench\v2\run.ps1 -Prepare** to prepare the pinned TodoMVC files and WebView2 observer. The harness expects the WebView2 assemblies and x64 loader under target\drawing, PowerShell 7, Node, MSVC dumpbin, Python with NumPy and OpenCV, and Windows English OCR.
 
-Untimed moves with a free pointer go directly to the selected point. Held moves, timed moves and strokes follow a path. A moving target can leave the requested point before contact.
+Use **-ProfileUIA** to measure accessibility reads, **-Stage todo** for the structured task and **-Stage canvas** for Excalidraw. Leave the pointer and keyboard idle during measurements. The harness uses a disposable left-side WebView2 window, a separate foreground marker, and a loopback CDP endpoint for that one page. It provides a single text goal to the same operator loop without opening the microphone. It never attaches to an existing Chrome profile.
 
-In the step log, `rx_pointer_us` and `rx_down_us` count microseconds from receipt of a complete tool message to the first successful native pointer submission and first press in that step. A missing edge has no timing. Later steps include earlier work in the same batch. These numbers exclude Gemini computation, transit to dark, application handling and display refresh.
-
-The SVG tip directs mouse messages to the window under it. During a drag the original child window keeps receiving motion and release. Non-client areas and some rejected messages can fall back to the shared Windows pointer in production. A posted message alone does not confirm that the app handled it.
-
-Keyboard focus is shared. An explicit click can activate another window. Physical keys interrupt dark. Keyboard input and shared-pointer fallback use tagged SendInput or an existing compatible VMulti device. Dark installs no driver. Windows can block input into elevated apps or secure desktops.
-
-## Build
-
-Run **.\build.ps1** with stable Rust for x86_64-pc-windows-msvc and MSVC Build Tools. Cargo builds **src/main.rs** and the script copies the release executable here.
-
-## Single pipe session
-
-Set **DARK_MIC=pipe** only for the child process. One local writer supplies headerless mono 16 kHz signed PCM16 little-endian at speech pace to **\\.\pipe\dark.microphone.v1**. Close the writer to flush the final partial frame and signal audioStreamEnd. No microphone fallback, speaker playback, second writer or reconnect. Startup, input and cleanup share a 30-second limit.
-
-## Single text session
-
-The isolated trial launcher in **bench/run.ps1** uses a disposable window and sends one lowercase instruction with its initial image. It sets DARK_TEXT, DARK_TRACE, DARK_TRACE_PID and DARK_TRACE_HWND together. Windows Graphics Capture targets that one window with no desktop fallback. A scoped SVG pointer sends mouse messages to the target child without moving the physical pointer. Application support varies. Keyboard input still requires foreground focus. A physical key or five quick mouse clicks take over during trials. Leaving the trial foreground stops the scoped run. Double Esc and Stop also work.
-
-The trial stores instruction text, window images, raw calls, timings and model reports locally in the selected results directory. **live/feedback.png**, when present, is the first settled feedback panel and stop button from the production drawing buffers. The trial discards audio and distinguishes model narration, engineer feedback and final display. It checks reported prompt counts before continuation and stops before the next estimate crosses 65,000. This local estimate cannot check billing or account-wide rate limits. No microphone, playback or reconnect is used.
+Local results under **results\v2** can contain task text, captured window images, browser profiles, input events and raw model usage counters. Keep them private. Runtime diagnostic messages go to **%LOCALAPPDATA%\dark\dark.log**.
