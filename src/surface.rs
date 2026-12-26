@@ -123,7 +123,8 @@ pub fn expand(lines: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
 }
 impl Action {
     pub fn parse(s: &str, w: i32, h: i32) -> Result<Self> {
-        let a: Self = serde_json::from_str(s)?;
+        let mut a: Self = serde_json::from_str(s)?;
+        a.key = a.key.filter(|s| !s.is_empty());
         let point = |[x, y]: [i32; 2]| (0..w).contains(&x) && (0..h).contains(&y);
         ensure!(
             a.x.is_some() == a.y.is_some()
@@ -212,4 +213,18 @@ fn entry_and_commit_preserve_the_chosen_field() {
             Some(1)
         );
     }
+}
+
+#[test]
+fn optional_empty_key_is_absent_on_pointer_input() {
+    let click = |key: &str| {
+        Action::parse(
+            &serde_json::json!({"id":56,"op":"click","key":key}).to_string(),
+            960,
+            840,
+        )
+    };
+    assert!(click("").unwrap().key.is_none());
+    assert!(click("Return").is_err());
+    assert!(Action::parse(r#"{"op":"press","key":""}"#, 960, 840).is_err());
 }
