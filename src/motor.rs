@@ -699,11 +699,13 @@ pub fn run(
         let times = crate::native::pointer_times();
         let lost_target = result.as_ref().is_ok_and(|v| v.get("lost").is_some());
         let ok = result.is_ok() && !lost_target;
+        let to = ctl.point().ok();
         if (ok && op != "wait") || baseline.get().is_some() {
-            view.motion.input_sent(baseline.into_inner().flatten());
+            let click = to.filter(|_| matches!(op.as_str(), "click" | "double"));
+            view.motion
+                .input_sent(baseline.into_inner().flatten(), click);
         }
         let elapsed = begin.elapsed().as_micros();
-        let to = ctl.point().ok();
         let us = |t: Instant| t.duration_since(received).as_micros();
         let first = [times.moved, times.pressed, times.released, times.scrolled]
             .into_iter()

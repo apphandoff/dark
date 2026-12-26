@@ -541,7 +541,7 @@ impl Effect {
             let region = if point.is_none() {
                 view.area.around(center, 480, 240)
             } else {
-                view.area.around(center, 145, 65)
+                view.area.contact_area(center)
             };
             effects.push(Self {
                 point,

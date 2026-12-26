@@ -1,5 +1,15 @@
 # Failure ledger
 
+## P-034 · A focus change consumed an entire web decision
+
+Both compressed web runs sent a focus change as the result of clicking the chapter. [Window 1 frame 8](results/basic-benchmark-1/window1-web/live/08.jpg) sampled 24956 µs after input, [window 2 frame 8](results/basic-benchmark-1/window2-web/live/08.jpg) after 45630 µs. Both still show the search results. Against frame 7, excluding the two cursor neighborhoods, all 5541 and 5522 pixels with a channel delta above 45 lay in rows 69–117. The clicks were at window rows 202 and 201. The chapter is visible in both frame 9 images. These JPEG comparisons cannot locate the first native chapter repaint.
+
+In [window 2](results/basic-benchmark-1/window2-web/live/events.jsonl) the hand finished at +5878 ms. Frame 8 left at +6091 ms, periodic frame 9 at +6722 ms. Gemini used frame 8's ticket to click again at +8338 ms. This cost another 6357 prompt tokens and 2247 ms from frame 8 upload to the rejected call. The 144 ms between receipt preparation and frame 8 upload was already part of the 213 ms handoff. The stale decision followed the periodic write by 1616 ms. The repeat guard prevented contact. The [earlier hidden-choice failure](results/basic-benchmark-1/aq-names/live/06.jpg) showed only the new title above the click, with the code still absent.
+
+Require the existing post-click wait to ignore a lone distant repaint when a relevant scene follows within its deadline. Direct changes and complete results spanning the click must be eligible immediately. No added decision turn or fixed sleep. Require live chapter confirmation without the repeat, and a fresh names code, before closing.
+
+The offline Rust test passed a synthetic focus outline to the production repaint selector, which returned the following change sampled 24497 µs later. In a separate comparison of archived JPEGs, masking the old and new sprite neighborhoods, the two web frame 8 changes had 4611 and 4524 changed edges confined to rows 69–116. Both missed the contact region. Both frame 9 images spanned it. The earlier names title alone had edges at rows 117–149 above a click at row 216. Both complete names results spanned the click. The archive lacks intervening native frames. A legitimate change confined away from the click can now use the remainder of the existing 300 ms observation window. Live timing and the next model decision remain unverified.
+
 ## P-038 · A slow result also changes the next decision's pixels
 
 The 11 saved web images were all 960 × 540. The old encoder nevertheless had a second failure path once uploads past 180 ms were allowed to complete. With the measured 80771-byte payload and a 253 ms upload, video_budget computes 41502 bytes. The old loop would shrink the next same-sized 960 × 540 result to a 688-pixel long edge and reduce JPEG quality from 79 to 61. This is a calculation from the old code, not an observed model failure. Require identical decision JPEGs under a 32000-byte stream budget and no stream budget, even for a periodic frame reused as a late result.

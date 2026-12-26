@@ -498,7 +498,7 @@ struct Probe {
 struct ResponseTime {
     pending: Vec<Probe>,
     observed: Vec<(u64, u64)>,
-    last_input: Option<(Instant, Arc<Scene>)>,
+    last_input: Option<(Instant, Arc<Scene>, Option<Point>)>,
 }
 impl ResponseTime {
     fn lead(&self) -> u64 {
@@ -745,9 +745,9 @@ impl Motion {
             .as_ref()
             .map(|v| v.image.clone())
     }
-    pub fn input_sent(&self, before: Option<Arc<Scene>>) {
+    pub fn input_sent(&self, before: Option<Arc<Scene>>, click: Option<Point>) {
         if let Some(image) = before.or_else(|| self.baseline()) {
-            self.response.lock().unwrap().last_input = Some((Instant::now(), image));
+            self.response.lock().unwrap().last_input = Some((Instant::now(), image, click));
         }
     }
     pub fn feedback(
@@ -765,7 +765,7 @@ impl Motion {
             };
             (r.last_input.take(), delay)
         };
-        let Some((sent, before)) = last else {
+        let Some((sent, before, click)) = last else {
             return self.snapshot(area, owner, after);
         };
         let mut obs = self.snapshot(area, owner, sent + delay)?;
@@ -782,7 +782,10 @@ impl Motion {
                 > threshold
         };
         let mut moving = shifting(&before, &obs.image);
-        let mut pending = !moving && before.area == area && !before.changed_in(&obs.image);
+        let target = click.map_or(area, |p| area.contact_area(p));
+        let mut pending =
+            !moving && before.area == area && !before.changed_across(&obs.image, target);
+        let first_pending = pending;
         let deadline = sent + Duration::from_millis(300);
         while (moving || pending) && Instant::now() < deadline {
             let wait = if pending {
@@ -806,12 +809,12 @@ impl Motion {
             };
             drop(tape);
             moving = shifting(&obs.image, &next.image);
-            pending = pending && !moving && !before.changed_in(&next.image);
+            pending = pending && !moving && !before.changed_across(&next.image, target);
             obs = next;
         }
         let _ = crate::config::trace(
             "repaint",
-            &serde_json::json!({"minimumUs":delay.as_micros(),"resultUs":(obs.at-sent).as_micros(),"waitUs":sent.elapsed().as_micros(),"unchanged":pending,"shifting":moving}),
+            &serde_json::json!({"minimumUs":delay.as_micros(),"resultUs":(obs.at-sent).as_micros(),"waitUs":sent.elapsed().as_micros(),"click":click,"firstPending":first_pending,"pending":pending,"shifting":moving}),
         );
         Ok(obs)
     }
@@ -1181,6 +1184,57 @@ mod tests {
     }
 
     #[test]
+    fn distant_focus_change_does_not_finish_a_click() {
+        let area = Area {
+            x: -100,
+            y: 20,
+            w: 400,
+            h: 240,
+        };
+        let click = [50, 140];
+        let before = Arc::new(Scene {
+            area,
+            pixels: vec![[20; 4]; 400 * 240],
+        });
+        let mut focus = (*before).clone();
+        for y in [14, 15, 42, 43] {
+            focus.pixels[y * 400 + 12..y * 400 + 388].fill([230; 4]);
+        }
+        assert!(before.changed_in(&focus));
+        assert!(!before.changed_across(&focus, area.contact_area(click)));
+        let mut complete = focus.clone();
+        for y in 181..195 {
+            complete.pixels[y * 400 + 170..y * 400 + 208].fill([230; 4]);
+        }
+        assert!(before.changed_across(&complete, area.contact_area(click)));
+        let motion = Motion::default();
+        motion.active(true);
+        motion.input_sent(Some(before), Some(click));
+        let at = Instant::now();
+        motion.publish_test(Observation {
+            at,
+            image: Arc::new(focus),
+            features: Arc::default(),
+        });
+        let later = Arc::new(complete);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(24));
+                motion.publish_test(Observation {
+                    at: Instant::now(),
+                    image: later.clone(),
+                    features: Arc::default(),
+                });
+            });
+            motion.feedback(area, None, at).unwrap()
+        });
+        assert!(Arc::ptr_eq(&result.image, &later));
+        eprintln!(
+            "distant_change_to_decision_us={}",
+            (result.at - at).as_micros()
+        );
+    }
+    #[test]
     fn accept_the_first_changed_frame_after_input() {
         let area = Area {
             x: 0,
@@ -1211,10 +1265,10 @@ mod tests {
             image: delivered.clone(),
             features: Arc::default(),
         });
-        motion.input_sent(pre);
+        motion.input_sent(pre, Some([96, 48]));
         let sent = {
             let timing = motion.response.lock().unwrap();
-            let (sent, old) = timing.last_input.as_ref().unwrap();
+            let (sent, old, _) = timing.last_input.as_ref().unwrap();
             assert!(Arc::ptr_eq(old, &before));
             *sent
         };

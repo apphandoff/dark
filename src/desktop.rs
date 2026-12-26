@@ -224,6 +224,9 @@ impl Area {
             h,
         }
     }
+    pub fn contact_area(self, point: [i32; 2]) -> Self {
+        self.around(point, 145, 65)
+    }
     pub fn capture(self) -> Result<Dib> {
         ensure!(
             !crate::config::scoped(),
@@ -286,9 +289,17 @@ impl Scene {
     }
 
     pub fn changed_in(&self, now: &Self) -> bool {
+        self.changed_across(now, self.area)
+    }
+
+    pub fn changed_across(&self, now: &Self, target: Area) -> bool {
         let a = self.area;
         let mut changed = 0;
         let mut edges = 0;
+        let mut left = a.x + a.w;
+        let mut right = a.x;
+        let mut top = a.y + a.h;
+        let mut bottom = a.y;
         for y in a.y..a.y + a.h - 2 {
             for x in a.x..a.x + a.w - 2 {
                 let Some(q) = now.sample(x, y) else { continue };
@@ -304,8 +315,18 @@ impl Scene {
                 };
                 if contrast(self, p) != contrast(now, q) {
                     edges += 1;
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = y;
                 }
-                if changed >= 48 && edges >= 16 {
+                if changed >= 48
+                    && edges >= 16
+                    && left < target.x + target.w
+                    && right >= target.x
+                    && top < target.y + target.h
+                    && bottom >= target.y
+                {
                     return true;
                 }
             }

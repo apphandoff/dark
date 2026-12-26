@@ -1,5 +1,9 @@
 # Decisions driven by live failures
 
+## P-034 · Use contact to decide when a repaint is useful
+
+Carry the final click position alongside the native pre-contact image. Replace the first change anywhere rule for clicks with a check that the changed area reaches or spans the existing contact neighborhood, keeping broad transitions and the existing bounded fallback. A distant focus outline alone can no longer end the wait early, and a direct change needs no fixed settling delay.
+
 ## P-038 · Keep decision pixels stable under backpressure
 
 Keep the first full JPEG as the decision image and generate a smaller copy only for an over-budget periodic upload. The local frame and unchanged-screen comparison use the full JPEG even if a slow write cut the stream budget. This removes repeated scaling from the decision path and prevents a change of background video quality from masquerading as new desktop content.
