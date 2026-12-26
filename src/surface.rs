@@ -86,18 +86,18 @@ pub fn expand(lines: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
         if step["op"] == "series"
             || step["op"] == "type" && (step.get("key").is_some() || step.get("values").is_some())
         {
-            let key = step["key"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .context("Missing commit key")?;
+            let key = step["key"].as_str().filter(|s| !s.trim().is_empty());
+            ensure!(key.is_some() || step.get("key").is_none(), "Invalid key");
             let entries = match (step.get("text"), step.get("values")) {
                 (Some(v), None) if step["op"] == "type" => std::slice::from_ref(v),
-                (None, Some(list)) if step["id"].is_u64() => {
-                    list.as_array().context("Expected values")?.as_slice()
-                }
+                (None, Some(list)) => list.as_array().context("Expected values")?.as_slice(),
                 _ => bail!("Ambiguous entry"),
             };
             ensure!((1..=24).contains(&entries.len()), "Invalid entry count");
+            ensure!(
+                entries.len() == 1 || key.is_some() && step["id"].is_u64(),
+                "List requires a field and commit key"
+            );
             for value in entries {
                 ensure!(value.is_string(), "Literal values required");
                 let mut entry = step.clone();
@@ -107,6 +107,7 @@ pub fn expand(lines: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
                 entry["op"] = "type".into();
                 entry["text"] = value.clone();
                 out.push(entry);
+                let Some(key) = key else { continue };
                 let mut commit = serde_json::json!({"op":"press","key":key});
                 if let Some(id) = step.get("id") {
                     commit["id"] = id.clone()
