@@ -292,6 +292,7 @@ pub struct Model {
     prior: Option<String>,
     spend: VecDeque<(Instant, u64)>,
     seen: std::collections::HashSet<String>,
+    disconnects: u32,
 }
 impl Model {
     pub fn new(key: config::Key, ui: crate::overlay::Overlay) -> Self {
@@ -304,6 +305,7 @@ impl Model {
             prior: None,
             spend: VecDeque::new(),
             seen: Default::default(),
+            disconnects: 0,
         }
     }
     async fn pace(&mut self, reserve: u64) -> Result<()> {
@@ -316,6 +318,8 @@ impl Model {
             if reserve + self.spend.iter().map(|(_, n)| n).sum::<u64>() <= 65000 {
                 break;
             }
+            self.actor = None;
+            self.prior = None;
             self.ui.status("Quota wait");
             config::trace(
                 "quota",
@@ -354,9 +358,6 @@ impl Model {
             )?;
             Live::start(socket, feed, !verify)
         };
-        if !verify && let Some(id) = self.prior.take() {
-            socket.send(None,json!({"toolResponse":{"functionResponses":[{"id":id,"name":"act","scheduling":"SILENT","response":{}}]}})).await?;
-        }
         self.ui.status("Reading window");
         Ok(Turn {
             socket,
@@ -425,6 +426,41 @@ impl Model {
         context: Value,
         frame: Option<crate::vision::Sample>,
     ) -> Result<Value> {
+        let prior_count = self.spend.len();
+        let result = self.exchange(turn, context, frame).await;
+        match result {
+            Err(e) if transient(&e) && self.disconnects < 2 => {
+                self.actor = None;
+                self.prior = None;
+                self.disconnects += 1;
+                if self.spend.len() == prior_count {
+                    self.spend.push_back((Instant::now(), 12500));
+                }
+                let seconds = if e.downcast_ref::<Fault>().is_some_and(|f| f.kind == "quota") {
+                    61
+                } else {
+                    1 << (self.disconnects - 1)
+                };
+                config::trace(
+                    "rollover",
+                    &json!({"reason":"unacknowledged turn","backoffSeconds":seconds}),
+                )?;
+                sleep(Duration::from_secs(seconds)).await;
+                Ok(json!({"unseen":true}))
+            }
+            Ok(reply) => {
+                self.disconnects = 0;
+                Ok(reply)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    async fn exchange(
+        &mut self,
+        turn: Turn,
+        context: Value,
+        frame: Option<crate::vision::Sample>,
+    ) -> Result<Value> {
         let Turn {
             mut socket,
             fresh,
@@ -438,6 +474,9 @@ impl Model {
             &json!({"readAndEncodeUs":ready.elapsed().as_micros()}),
         )?;
 
+        if !verify && let Some(id) = self.prior.take() {
+            socket.send(None,json!({"toolResponse":{"functionResponses":[{"id":id,"name":"act","scheduling":"SILENT","response":{}}]}})).await?;
+        }
         let at = Instant::now();
         if fresh && frame.is_some() {
             let uploaded = socket.prime(frame.clone()).await?;
@@ -529,6 +568,7 @@ impl Model {
         self.actor = None;
         self.prior = None;
         self.seen.clear();
+        self.disconnects = 0;
     }
 }
 
@@ -606,11 +646,17 @@ fn normalized_gestures_reach_native_pixels_once() {
 }
 
 fn transient(e: &anyhow::Error) -> bool {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
     e.is::<tokio::time::error::Elapsed>()
         || e.is::<std::io::Error>()
         || matches!(
             e.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
-            Some(tokio_tungstenite::tungstenite::Error::Io(_))
+            Some(
+                Error::Io(_)
+                    | Error::ConnectionClosed
+                    | Error::AlreadyClosed
+                    | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+            )
         )
         || e.downcast_ref::<Fault>()
             .is_some_and(|f| matches!(f.kind, "quota" | "maintenance" | "transport"))
@@ -730,4 +776,14 @@ fn unconfirmed_verify_cannot_accept_text_only_success() {
         &json!({"goal":"audit"}),
         &json!({"promptTokensDetails":[{"modality":"TEXT","tokenCount":145}]})
     ));
+}
+
+#[test]
+fn connection_reset_is_transient_but_expired_authority_is_not() {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    assert!(transient(
+        &Error::Protocol(ProtocolError::ResetWithoutClosingHandshake).into()
+    ));
+    assert!(transient(&Error::ConnectionClosed.into()));
+    assert!(!transient(&anyhow::anyhow!("Expired model view")));
 }

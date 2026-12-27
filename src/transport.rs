@@ -193,7 +193,7 @@ impl Reader {
     pub async fn read(&mut self) -> Result<(tokio::time::Instant, Value)> {
         loop {
             let Some(message) = self.0.next().await else {
-                anyhow::bail!("WebSocket EOF without close frame");
+                return Err(Error::ConnectionClosed).context("WebSocket EOF without close frame");
             };
             let received = tokio::time::Instant::now();
             let msg = message.context("WebSocket receive")?;
@@ -205,7 +205,9 @@ impl Reader {
                 Message::Close(Some(c)) => {
                     return Err(Fault::remote(c.code.into(), &c.reason)).context("WebSocket close");
                 }
-                Message::Close(None) => anyhow::bail!("WebSocket close without code"),
+                Message::Close(None) => {
+                    return Err(Error::ConnectionClosed).context("WebSocket close without code");
+                }
                 Message::Text(_) | Message::Binary(_) => {
                     serde_json::from_slice(&msg.into_data()).context("WebSocket JSON")?
                 }

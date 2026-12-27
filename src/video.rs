@@ -129,8 +129,9 @@ impl Live {
         self.tx
             .send((frame, message, tx))
             .await
-            .map_err(|_| anyhow::anyhow!("Video writer closed"))?;
-        rx.await.context("Video writer stopped")?
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        rx.await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?
     }
 }
 
