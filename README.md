@@ -16,6 +16,6 @@ Normal Windows targets use UI Automation patterns and background window messages
 
 Run **.\bench\v2\run.ps1 -Prepare** to prepare the pinned TodoMVC files and WebView2 observer. The harness expects the WebView2 assemblies and x64 loader under target\drawing, PowerShell 7, Node, MSVC dumpbin, Python with NumPy and OpenCV, and Windows English OCR.
 
-Use **-ProfileUIA** to measure accessibility reads, **-Stage todo** for the structured task and **-Stage canvas** for Excalidraw. Leave the pointer and keyboard idle during measurements. The harness uses a disposable left-side WebView2 window, a separate foreground marker, and a loopback CDP endpoint for that one page. It provides a single text goal to the same operator loop without opening the microphone. It never attaches to an existing Chrome profile.
+Use **-ProfileUIA** to measure accessibility reads, **-Stage todo** for the structured task and **-Stage canvas** for Excalidraw. Leave the pointer and keyboard idle during measurements. The harness uses a disposable left-side WebView2 window, the unchanged foreground window, and a loopback CDP endpoint for that one page. It provides a single text goal to the same operator loop without opening the microphone. It never attaches to an existing Chrome profile.
 
 Local results under **results\v2** can contain task text, captured window images, browser profiles, input events and raw model usage counters. Keep them private. Runtime diagnostic messages go to **%LOCALAPPDATA%\dark\dark.log**.

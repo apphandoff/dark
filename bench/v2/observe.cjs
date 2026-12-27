@@ -145,7 +145,7 @@ async function run(){
   const temp=http.createServer()
   const port=await listen(temp)
   await new Promise(resolve=>temp.close(resolve))
-  host=spawn(path.join(cache,'Workbench.exe'),[url,dir,String(port),mode],{windowsHide:false})
+  host=spawn(path.join(cache,'Workbench.exe'),[url,dir,String(port)],{windowsHide:false})
   const hwnd=await until(()=>fs.existsSync(file('hwnd'))&&fs.readFileSync(file('hwnd'),'utf8').trim(),25000)
   const page=await until(async()=>{
     const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()

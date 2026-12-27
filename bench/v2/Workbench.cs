@@ -6,45 +6,26 @@ using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using Microsoft.Web.WebView2.WinForms;
 class Workbench : Form {
-    readonly bool background;
     readonly IntPtr original;
     const int WS_EX_NOACTIVATE=0x08000000;
     const uint SWP_NOACTIVATE=0x0010;
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
-    protected override bool ShowWithoutActivation {get{return background;}}
+    protected override bool ShowWithoutActivation {get{return true;}}
     protected override CreateParams CreateParams {
         get {
             var style=base.CreateParams;
-            if(background)style.ExStyle|=WS_EX_NOACTIVATE;
+            style.ExStyle|=WS_EX_NOACTIVATE;
             return style;
         }
     }
     protected override void OnLoad(EventArgs e){
         base.OnLoad(e);
-        if(background&&!SetWindowPos(Handle,new IntPtr(1),0,0,0,0,SWP_NOACTIVATE|3))throw new InvalidOperationException("Cannot place background target");
+        if(!SetWindowPos(Handle,new IntPtr(1),0,0,0,0,SWP_NOACTIVATE|3))throw new InvalidOperationException("Cannot place background target");
     }
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
-    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
-    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint source,uint dest,bool join);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,IntPtr pid);
-    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-    bool TryActivateMarker(IntPtr desired){
-        var owner=GetForegroundWindow();
-        if(owner==desired)return true;
-        var current=GetCurrentThreadId();
-        var prior=GetWindowThreadProcessId(owner,IntPtr.Zero);
-        bool attached=current!=prior && prior!=0 && AttachThreadInput(current,prior,true);
-        try{
-            if(GetForegroundWindow()!=owner)return false;
-            SetForegroundWindow(desired);
-            marker.Activate();
-        }finally{if(attached)AttachThreadInput(current,prior,false);}
-        return GetForegroundWindow()==desired;
-    }
     readonly string path;
-    readonly Form marker = new Form();
     volatile bool done;
     void Poll(IntPtr focus) {
         using(var csv = new StreamWriter(Path.Combine(path,"cursor.csv"))) {
@@ -60,16 +41,11 @@ class Workbench : Form {
             } while(!done);
         }
     }
-    Workbench(string url,string folder,int port,bool background) {
-        this.background=background;
+    Workbench(string url,string folder,int port) {
         original=GetForegroundWindow();
         path=folder;
         Text="Target";StartPosition=FormStartPosition.Manual;FormBorderStyle=FormBorderStyle.None; AutoScaleMode=AutoScaleMode.None;
-        Bounds=new Rectangle(0,160,960,840);TopMost=!background;ShowInTaskbar=!background;
-        marker.Text="Observer";marker.FormBorderStyle=FormBorderStyle.None;
-        marker.StartPosition=FormStartPosition.Manual;marker.AutoScaleMode=AutoScaleMode.None;
-        marker.Bounds=new Rectangle(10,70,340,55);marker.TopMost=true;
-        marker.Controls.Add(new Label{Dock=DockStyle.Fill, TextAlign=ContentAlignment.MiddleCenter,Text="Background input trial",ForeColor=Color.White,BackColor=Color.DarkSlateBlue, Font=new Font("Segoe UI",13)});
+        Bounds=new Rectangle(0,160,960,840);ShowInTaskbar=false;
         var view=new WebView2 { Dock=DockStyle.Fill, CreationProperties=new CoreWebView2CreationProperties { UserDataFolder=Path.Combine(folder,"profile"), AdditionalBrowserArguments="--remote-debugging-address=127.0.0.1 --remote-debugging-port="+port }};
         Controls.Add(view);
         var loop=new System.Windows.Forms.Timer{Interval=60};
@@ -94,13 +70,7 @@ class Workbench : Form {
                         Close();return;
                     }
                     var focus=original;
-                    if(!background){
-                        marker.Show();
-                        focus=marker.Handle;
-                        if(!TryActivateMarker(focus)){
-                            File.WriteAllText(Path.Combine(path,"failure"),"Observer not in foreground");Close();return;
-                        }
-                    }else if(focus==IntPtr.Zero||GetForegroundWindow()!=focus||focus==Handle){
+                    if(focus==IntPtr.Zero||GetForegroundWindow()!=focus||focus==Handle){
                         File.WriteAllText(Path.Combine(path,"failure"),"Original foreground changed");Close();return;
                     }
                     new Thread(()=>Poll(focus)).Start();
@@ -109,10 +79,10 @@ class Workbench : Form {
                 view.Source=expected;
             } catch(Exception ex) {File.WriteAllText(Path.Combine(path,"failure"),ex.ToString());Close();}
         };
-        FormClosing+=delegate{done=true;marker.Close();};
+        FormClosing+=delegate{done=true;};
     }
     [STAThread] static void Main(string[] args) {
         SetProcessDpiAwarenessContext((IntPtr)(-4));Application.EnableVisualStyles();
-        Application.Run(new Workbench(args[0],args[1],int.Parse(args[2]),args[3]=="todo"));
+        Application.Run(new Workbench(args[0],args[1],int.Parse(args[2])));
     }
 }
