@@ -114,7 +114,10 @@ pub fn packet(session: u32, direction: &str, packet: &serde_json::Value) -> Resu
             .create(true)
             .append(true)
             .open(dir.join("wire.jsonl"))?;
-        writeln!(f, "[{session},\"{direction}\",{packet}]")?;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis();
+        writeln!(f, "[{session},\"{direction}\",{packet},{ms}]")?;
     }
     Ok(())
 }
@@ -252,4 +255,20 @@ pub fn log(subsystem: &str, detail: impl std::fmt::Display) {
     } else {
         *sink = None;
     }
+}
+
+pub async fn probe_barrier() -> Result<()> {
+    if let Some((dir, _, _)) = TRACE.get()
+        && std::env::var_os("DARK_IDLE_PROBE").is_some()
+    {
+        fs::write(dir.join("probe"), [])?;
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            while !dir.join("resume").is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("Idle observer unavailable")?;
+    }
+    Ok(())
 }

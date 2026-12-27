@@ -108,7 +108,7 @@ impl Socket {
 
         let at = tokio::time::Instant::now();
         let (ws, _) = match timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(6),
             connect_async_with_config(req, None, true),
         )
         .await
@@ -150,11 +150,16 @@ impl Socket {
             }
         }
     }
-    pub async fn close(mut self) {
-        let _ = timeout(Duration::from_millis(350), self.0.0.close()).await;
-    }
 }
 impl Writer {
+    pub async fn barrier(&mut self) -> Result<()> {
+        timeout(
+            Duration::from_secs(2),
+            self.0.send(Message::Ping(b"frame".as_slice().into())),
+        )
+        .await??;
+        Ok(())
+    }
     pub async fn send_timed(&mut self, msg: Value, limit: Duration) -> Result<bool> {
         anyhow::ensure!(self.1 == 0, "Unexpected streaming input during text trial");
         match timeout(limit, self.0.send(Message::Text(msg.to_string().into()))).await {
@@ -165,7 +170,10 @@ impl Writer {
     }
     pub async fn send(&mut self, msg: Value) -> Result<()> {
         anyhow::ensure!(
-            self.1 == 0 || msg.get("realtimeInput").is_none(),
+            self.1 == 0
+                || msg.get("realtimeInput").is_none()
+                || msg["realtimeInput"]["video"].is_object()
+                || msg["realtimeInput"]["text"].is_string(),
             "Unexpected streaming input during text trial"
         );
         timeout(
@@ -190,6 +198,9 @@ impl Reader {
             let received = tokio::time::Instant::now();
             let msg = message.context("WebSocket receive")?;
             let v: Value = match msg {
+                Message::Pong(b) if b.as_ref() == b"frame" => {
+                    return Ok((received, serde_json::json!({"frameAck":true})));
+                }
                 Message::Pong(_) | Message::Ping(_) => return Ok((received, Value::Null)),
                 Message::Close(Some(c)) => {
                     return Err(Fault::remote(c.code.into(), &c.reason)).context("WebSocket close");
@@ -201,6 +212,18 @@ impl Reader {
                 _ => continue,
             };
             if self.1 != 0 {
+                if v["serverContent"]["modelTurn"]["parts"]
+                    .as_array()
+                    .is_some_and(|ps| {
+                        ps.iter().any(|p| {
+                            p["inlineData"]["mimeType"]
+                                .as_str()
+                                .is_some_and(|t| t.starts_with("audio/"))
+                        })
+                    })
+                {
+                    crate::config::packet(self.1, "audioOutput", &Value::Null)?;
+                }
                 for field in ["toolCall", "usageMetadata"] {
                     if let Some(data) = v.get(field) {
                         crate::config::packet(self.1, field, data)?;

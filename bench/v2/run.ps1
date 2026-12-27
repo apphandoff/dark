@@ -34,7 +34,5 @@ if(Get-Process dark -ErrorAction SilentlyContinue){throw "Dark is already runnin
 $tool=(Get-ChildItem "C:\Program Files*\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
 & $tool /imports "$root\dark.exe" | Set-Content "$cache/imports.txt"
 if($LASTEXITCODE -or (Select-String -Path "$cache/imports.txt" -Pattern '\b(SendInput|SetCursorPos|SetPhysicalCursorPos|mouse_event)\b')){throw "Cannot exclude cursor mutation imports"}
-. "$PSScriptRoot/idle.ps1"
-if($Stage -ne "todo"){Wait-DarkBenchIdle}
 node "$PSScriptRoot/observe.cjs" $Stage $cache $root
 if($LASTEXITCODE){throw "Trial failed, inspect local artifacts"}

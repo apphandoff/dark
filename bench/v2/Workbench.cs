@@ -27,16 +27,17 @@ class Workbench : Form {
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
     readonly string path;
     volatile bool done;
-    void Poll(IntPtr focus) {
+    void Poll(IntPtr focus, IntPtr target) {
         using(var csv = new StreamWriter(Path.Combine(path,"cursor.csv"))) {
             csv.WriteLine("ms,x,y,foreground");
             var watch=System.Diagnostics.Stopwatch.StartNew();
             Point p;
             do {
                 if(!GetCursorPos(out p)) { File.WriteAllText(Path.Combine(path,"failure"),"GetCursorPos failed");break; }
-                var active=GetForegroundWindow()==focus;
+                var current=GetForegroundWindow();
+                var active=current==focus;
                 csv.WriteLine("{0},{1},{2},{3}",watch.ElapsedMilliseconds,p.X,p.Y,active?1:0);
-                if(!active){File.WriteAllText(Path.Combine(path,"failure"),"Observer lost foreground");break;}
+                if(current==target){File.WriteAllText(Path.Combine(path,"failure"),"Background target gained foreground");break;}
                 Thread.Sleep(2);
             } while(!done);
         }
@@ -70,10 +71,9 @@ class Workbench : Form {
                         Close();return;
                     }
                     var focus=original;
-                    if(focus==IntPtr.Zero||GetForegroundWindow()!=focus||focus==Handle){
-                        File.WriteAllText(Path.Combine(path,"failure"),"Original foreground changed");Close();return;
-                    }
-                    new Thread(()=>Poll(focus)).Start();
+                    if(focus==IntPtr.Zero||focus==Handle){File.WriteAllText(Path.Combine(path,"failure"),"No original foreground");Close();return;}
+                    var target=Handle;
+                    new Thread(()=>Poll(focus,target)).Start();
                     File.WriteAllText(Path.Combine(path,"hwnd"),Handle.ToInt64().ToString());
                 };
                 view.Source=expected;

@@ -13,6 +13,7 @@ mod overlay;
 mod surface;
 mod target;
 mod transport;
+mod video;
 mod vision;
 mod voice;
 
@@ -90,7 +91,7 @@ async fn start() -> Result<()> {
         let result = job::run(goal, &mut target, &mut actor, &permit)
             .await
             .map(|s| ui.line(&s));
-        actor.finish_accounting().await?;
+
         return result;
     }
     let (tx, mut instructions) = tokio::sync::watch::channel(None);

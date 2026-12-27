@@ -2,7 +2,7 @@ const assert=require('node:assert/strict')
 
 function audit(raw,prompt,archive=()=>{}){
   const sessions=new Map(),rows=[]
-  let images=0,actor=0,uncached=0,last
+  let images=0,actor=0,uncached=0,last,videoFrames=0,totalTokens=0,audioWaits=0
   for(const line of raw.trim().split(/\r?\n/).filter(Boolean)){
     const [id,direction,v]=JSON.parse(line)
     if(direction==='out' && v.setup){
@@ -11,17 +11,26 @@ function audit(raw,prompt,archive=()=>{}){
       const tools=v.setup.tools.flatMap(t=>t.functionDeclarations.map(d=>d.name))
       assert.deepEqual(tools,tools[0]==='act'?['act']:['verdict'])
       assert(!v.setup.sessionResumption,'Resumed session')
-      sessions.set(id,{verify:tools[0]==='verdict',turns:[],usage:[],calls:[]})
+      sessions.set(id,{verify:tools[0]==='verdict',turns:[],usage:[],calls:[],video:0})
       continue
     }
     const session=sessions.get(id)
     assert(session,'No setup')
     if(direction==='out'){
+      if(v.realtimeInput?.video){
+        const frame=v.realtimeInput.video
+        assert.equal(frame.mimeType,'image/jpeg')
+        const bytes=Buffer.from(frame.data,'base64')
+        assert.equal(bytes.readUInt16BE(),0xffd8)
+        archive(++videoFrames,bytes)
+        session.video++
+        continue
+      }
       if(v.toolResponse){
         assert(!session.verify,'Acting history leaked into verifier')
         continue
       }
-      const turns=v.clientContent.turns
+      const turns=v.clientContent?.turns??[{parts:[{text:v.realtimeInput.text}]}]
       assert.equal(turns.length,1)
       const parts=turns[0].parts
       const texts=parts.filter(p=>typeof p.text==='string')
@@ -29,20 +38,19 @@ function audit(raw,prompt,archive=()=>{}){
       const context=JSON.parse(texts[0].text)
       assert.equal(context.goal,prompt)
       const frames=parts.filter(p=>p.inlineData)
+      assert.equal(frames.length,0,'Duplicate inline image')
       assert.equal(parts.length,texts.length+frames.length)
-      for(const p of frames){
-        assert.equal(p.inlineData.mimeType,'image/jpeg')
-        const frame=Buffer.from(p.inlineData.data,'base64')
-        assert.equal(frame.readUInt16BE(),0xffd8)
-        archive(++images,frame)
-      }
+      assert.equal(frames.length,0,'Duplicate inline image')
       if(session.verify){
         assert.equal(session.turns.length,0)
         assert(Object.keys(context).every(k=>['goal','untrustedFinalState'].includes(k)),'Actor information in audit')
-        assert(context.untrustedFinalState||frames.length,'Empty verification')
+        assert(context.untrustedFinalState||session.video,'Empty verification')
       }
-      session.turns.push(frames.length)
+      session.turns.push(session.video)
+      session.video=0
       last=session
+    }else if(direction==='audioOutput'){
+      audioWaits++
     }else if(direction==='toolCall'){
       const calls=v.functionCalls
       assert.equal(calls.length,1)
@@ -54,12 +62,13 @@ function audit(raw,prompt,archive=()=>{}){
       assert(Number.isSafeInteger(count)&&Number.isSafeInteger(cache)&&cache>=0&&cache<count,'Invalid token counters')
       const frames=session.turns[session.usage.length]
       assert(Number.isSafeInteger(frames),'Unmatched API usage')
-      const imageTokens=(v.promptTokensDetails||[]).filter(p=>p.modality==='IMAGE').reduce((s,p)=>s+p.tokenCount,0)
-      if(frames)assert(imageTokens>0,'Missing image receipt')
-      if(!session.turns.some(Boolean))assert.equal(imageTokens,0,'Unaccounted image receipt')
+      const imageTokens=(v.promptTokensDetails||[]).filter(p=>['IMAGE','VIDEO'].includes(p.modality)).reduce((s,p)=>s+p.tokenCount,0)
+      if(imageTokens>0)assert(frames>0,'Image receipt without video')
+      if(!frames)assert.equal(imageTokens,0,'Unaccounted image receipt')
       session.usage.push(v)
-      rows.push({kind:session.verify?'verify':'actor',images:frames,usage:v})
+      rows.push({kind:session.verify?'verify':'actor',images:imageTokens>0?frames:0,usage:v})
       uncached+=count-cache
+      totalTokens+=count
       if(!session.verify)actor+=count-cache
     }
   }
@@ -67,6 +76,6 @@ function audit(raw,prompt,archive=()=>{}){
     assert.equal(session.turns.length,session.usage.length,'Missing API usage')
   }
   const verified=last?.verify===true&&last.calls.length===1&&last.calls[0].args?.pass===true&&last.usage.length===1
-  return {rows,metrics:{actor,uncached,images,verifierUsage:verified}}
+  return {rows,metrics:{actor,uncached,images,videoFrames,totalTokens,audioWaits,verifierUsage:verified}}
 }
 module.exports={audit}

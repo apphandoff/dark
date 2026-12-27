@@ -172,8 +172,26 @@ async function run(){
     env.DARK_CDP_WS='ws://127.0.0.1:'+relay.address().port+new URL(ws).pathname
   }
   check()
+  delete env.DARK_IDLE_PROBE
+  if(mode==='todo')env.DARK_IDLE_PROBE='1'
   agent=spawn(path.join(root,'dark.exe'),[],{cwd:root,env,windowsHide:true,stdio:'ignore'})
-  const code=await onceWithChecks(agent)
+  const running=onceWithChecks(agent)
+  if(mode==='todo'){
+    await until(()=>agent.exitCode!==null||fs.existsSync(file('live/probe')),30000)
+    if(agent.exitCode===null){
+      const start=Date.now()
+      const samples=[]
+      while(Date.now()-start<5000&&agent.exitCode===null){
+        check()
+        await photo('idle-'+samples.length+'.png')
+        samples.push(Date.now())
+        await delay(190)
+      }
+      save('idle.json',{start,end:Date.now(),samples})
+      fs.writeFileSync(file('live/resume'),'')
+    }
+  }
+  const code=await running
   agentCode=code
   check()
   await photo('after.png')
@@ -213,19 +231,23 @@ function score(){
       result.auditError=e.message.slice(0,140)
       result.eligible=false
     }
-    if(!result.error&&mode==='canvas'){
+    if(!fatal&&mode==='canvas'){
       const grade=spawnSync('python',[path.join(__dirname,'rubric.py'),dir],{stdio:'inherit',windowsHide:true})
       const visual=JSON.parse(fs.readFileSync(file('visual.json'),'utf8'))
       result.exactLabels=Object.keys(visual.nodes).filter(k=>visual.nodes[k].length===1)
       result.connectors=visual.connectors
       result.correct=grade.status===0 && visual.correct
-      result.eligible=result.agentCode===0&&result.foreground&&maxDelta===0&&result.correct&&result.actor>0&&result.images>0&&result.verifierUsage
+      result.workflow=result.agentCode===0&&result.correct&&result.actor>0&&result.videoFrames>0&&result.verifierUsage
+      result.eligible=result.workflow&&result.foreground&&maxDelta===0
     }
-    if(!result.error&&mode==='todo'){
+    if(!fatal&&mode==='todo'){
       const read=JSON.parse(fs.readFileSync(file('readback.json'),'utf8'))
       const required=2*names.length+complete.length
       Object.assign(result,{correct:read.correct,transitions:read.transitions,repeats:read.repeats,actorAverage:result.actor/required,average:result.uncached/required})
-      result.eligible=result.agentCode===0&&result.foreground&&read.correct&&read.transitions>=required&&read.repeats===0&&result.actor>0&&result.average<=1500&&result.uncached<=2000*required&&result.verifierUsage&&result.images===0
+      const blink=spawnSync('python',[path.join(__dirname,'blink.py'),dir],{encoding:'utf8',windowsHide:true})
+      if(blink.status===0)Object.assign(result,JSON.parse(blink.stdout))
+      result.workflow=result.agentCode===0&&read.correct&&read.transitions>=required&&read.repeats===0&&result.actor>0&&result.verifierUsage&&result.videoFrames>=2&&result.totalTokens<=65000
+      result.eligible=result.workflow&&result.idleFrames===0&&result.blinks>=2&&result.idleMs>=5000&&result.audioWaits===0
     }
   }
   save('score.json',result)

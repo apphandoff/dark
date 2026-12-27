@@ -53,19 +53,20 @@ enum Route {
 pub struct Observation {
     started: Instant,
     pub view: View,
-    frame: Option<Sample>,
+    pub frame: Option<Sample>,
+    visual: bool,
 }
 impl Observation {
     pub fn fresh_for(&self, ready: Instant) -> bool {
         self.started >= ready && self.frame.as_ref().is_none_or(|f| f.at >= ready)
     }
-    pub fn picture(&self) -> Result<Option<Vec<u8>>> {
-        self.frame.as_ref().map(Sample::jpeg).transpose()
-    }
     pub fn dimensions(&self) -> Option<[i32; 2]> {
+        if !self.visual {
+            return None;
+        }
         self.frame
             .as_ref()
-            .map(|p| [p.image.area.w, p.image.area.h])
+            .map(|s| [s.image.area.w, s.image.area.h])
     }
 }
 pub struct Target {
@@ -117,15 +118,15 @@ impl Target {
         }
         unreachable!()
     }
+    pub fn video(&self) -> tokio::sync::watch::Receiver<Option<Sample>> {
+        self.feed.subscribe()
+    }
     pub async fn observe(&mut self, visual: bool) -> Result<Observation> {
         let started = Instant::now();
         let view = self.read().await?;
-        let frame = if visual || view.canvas {
-            Some(self.frame().await?)
-        } else {
-            None
-        };
+        let frame = Some(self.frame().await?);
         Ok(Observation {
+            visual: visual || view.canvas,
             started,
             view,
             frame,
@@ -141,7 +142,9 @@ impl Target {
         if current.canvas != seen.view.canvas || current.nodes != seen.view.nodes {
             return Ok(false);
         }
-        if let Some(ref prior) = seen.frame {
+        if seen.visual
+            && let Some(ref prior) = seen.frame
+        {
             return Ok(!prior.changed(&self.frame().await?));
         }
         Ok(true)
@@ -276,6 +279,7 @@ fn observations_before_a_connection_or_quota_wait_are_retired() {
         started: ready - Duration::from_secs(61),
         view: View::default(),
         frame: None,
+        visual: false,
     };
     assert!(!seen.fresh_for(ready));
     seen.started = ready;

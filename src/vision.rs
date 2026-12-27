@@ -93,6 +93,9 @@ impl Feed {
         });
         Self { rx, refresh }
     }
+    pub fn subscribe(&self) -> watch::Receiver<Option<Sample>> {
+        self.rx.clone()
+    }
     pub fn latest(&self) -> Option<Sample> {
         self.rx.borrow().clone()
     }

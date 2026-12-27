@@ -124,7 +124,7 @@ pub async fn run(
         ensure!(permit.active(), "Interrupted");
         let submitted = std::mem::take(&mut final_batch);
         let pixels = visual || canvas;
-        let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(submitted,pixels)=>t?};
+        let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(submitted,pixels,target.video())=>t?};
         let seen = target.observe(visual).await?;
         canvas = seen.view.canvas;
         let image = seen.dimensions().is_some();
@@ -158,7 +158,7 @@ pub async fn run(
             let (turn, seen) = if let Some(turn) = audit {
                 (turn, seen)
             } else {
-                let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(true,image)=>t?};
+                let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(true,image,target.video())=>t?};
                 (turn, target.observe(visual).await?)
             };
             let verdict = tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.verify(turn,&job.goal,&seen)=>r?};
