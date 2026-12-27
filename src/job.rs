@@ -16,6 +16,7 @@ pub(crate) struct Job {
     pub steps: VecDeque<String>,
     pub failures: VecDeque<String>,
     blocked: HashSet<(u64, String)>,
+    failed_points: Vec<(String, crate::vision::Patch)>,
     pub remaining: VecDeque<String>,
     stagnant: u32,
     pub changes: u32,
@@ -33,19 +34,40 @@ fn state(view: &View) -> u64 {
     }
     h.finish()
 }
+fn location(a: &Action, view: &View) -> Option<[i32; 2]> {
+    a.id.and_then(|id| view.nodes.get(&id)?.point)
+        .or_else(|| Some([a.x?, a.y?]))
+        .map(|p| p.map(|v| v.div_euclid(12) * 12 + 6))
+}
 fn identity(a: &Action, view: &View) -> String {
     let mut action = a.clone();
     action.ms = None;
+    if a.op != "scroll" {
+        action.steps = None;
+    }
+    if let Some([x, y]) = location(a, view) {
+        action.x = Some(x);
+        action.y = Some(y);
+    }
+    action.to = action.to.map(|p| p.map(|v| v.div_euclid(12)));
     action.id = None;
     action.key = action.key.map(|k| {
         k.to_lowercase()
             .replace("return", "enter")
             .replace("control", "ctrl")
     });
-    let target =
-        a.id.and_then(|id| view.nodes.get(&id))
-            .map(|n| (&n.role, &n.name, n.point));
-    format!("{action:?}{target:?}")
+    format!("{action:?}")
+}
+fn summary(line: &str) -> String {
+    let Ok(step) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.into();
+    };
+    let op = step["op"].as_str().unwrap_or("");
+    let value = step["text"]
+        .as_str()
+        .or_else(|| step["key"].as_str())
+        .unwrap_or("");
+    format!("{op} {value}").trim().chars().take(140).collect()
 }
 impl Job {
     fn new(goal: String) -> Self {
@@ -55,6 +77,7 @@ impl Job {
             steps: VecDeque::new(),
             failures: VecDeque::new(),
             blocked: HashSet::new(),
+            failed_points: Vec::new(),
             stagnant: 0,
             changes: 0,
         }
@@ -90,13 +113,16 @@ impl Job {
             Ok(v) => {
                 self.changes += 1;
                 self.stagnant = 0;
-                keep(&mut self.steps, line.into());
+                if self.steps.len() == 48 {
+                    self.steps.pop_front();
+                }
+                self.steps.push_back(summary(line));
                 Ok(Some(v))
             }
             Err(e) => {
                 self.blocked.insert(entry);
                 self.stagnant += 1;
-                keep(&mut self.failures, format!("{line}: {e:#}"));
+                keep(&mut self.failures, format!("{e:#} ({})", summary(line)));
                 config::trace(
                     "batchAbort",
                     &json!({"action":line,"error":format!("{e:#}")}),
@@ -229,8 +255,18 @@ pub async fn run(
                 }
             };
             let signature = (state(&current), identity(&a, &current));
+            let patch = location(&a, &current)
+                .and_then(|p| target.video().borrow().as_ref().map(|frame| frame.patch(p)));
+            if let Some(ref now) = patch {
+                ensure!(
+                    !job.failed_points
+                        .iter()
+                        .any(|(action, old)| action == &signature.1 && !old.changed(now)),
+                    "No new evidence at failed target"
+                );
+            }
             ensure!(
-                !job.blocked.contains(&signature),
+                !job.blocked.contains(&signature) || current.canvas && patch.is_some(),
                 "Stopped repeated failed action"
             );
             ensure!(
@@ -244,6 +280,11 @@ pub async fn run(
             } else {
                 target.step(&current, &a, &permit.cancelled).await
             };
+            if result.is_err()
+                && let Some(patch) = patch
+            {
+                job.failed_points.push((signature.1.clone(), patch));
+            }
             match job.record(signature, line, result)? {
                 Some(next) => current = next,
                 None => {
@@ -306,5 +347,36 @@ mod tests {
         );
         assert!(job.blocked.contains(&sig("Enter")));
         assert!(job.steps.is_empty());
+    }
+
+    #[test]
+    fn dead_click_ignores_jitter_and_irrelevant_payload_fields() {
+        let v = View::default();
+        let click = |x, steps| {
+            identity(
+                &Action {
+                    op: "click".into(),
+                    x: Some(x),
+                    y: Some(71),
+                    steps,
+                    ..Default::default()
+                },
+                &v,
+            )
+        };
+        assert_eq!(click(65, None), click(67, Some(1)));
+        assert_ne!(click(65, None), click(99, None));
+    }
+    #[test]
+    fn rollover_retains_literal_progress_without_expired_controls() {
+        let mut job = Job::new("draft".into());
+        for i in 0..19 {
+            let line = json!({"op":"type","id":i+1,"text":format!("entry-{i}")}).to_string();
+            job.record((i, line.clone()), &line, Ok(View::default()))
+                .unwrap();
+        }
+        assert_eq!(job.changes, 19);
+        assert!(job.steps.front().unwrap().contains("entry-0"));
+        assert!(!job.steps.iter().any(|s| s.contains("id")));
     }
 }

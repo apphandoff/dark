@@ -166,7 +166,9 @@ impl Target {
             Route::Native(h) => h.dispatch(a, node, cancel),
             Route::Page(h) => h.dispatch(a, node, cancel).await,
         };
-        if a.op == "drag" {
+        if result.is_err() {
+            self.ui.pointer(None, false, false)
+        } else if a.op == "drag" {
             self.ui.pointer(a.to.or(p).map(screen), false, false)
         }
         result
@@ -182,7 +184,7 @@ impl Target {
                     if editor(&current).is_some() {
                         return Ok::<_, anyhow::Error>(current);
                     }
-                    tokio::time::sleep(Duration::from_millis(24)).await;
+                    self.feed.fresh(Instant::now(), until).await?;
                 }
             })
             .await
@@ -227,10 +229,10 @@ impl Target {
                 return Ok(next);
             }
             if !visual || old.is_none() {
-                tokio::time::sleep_until(
-                    deadline.min(Instant::now() + Duration::from_millis((attempts * 8).min(80))),
-                )
-                .await;
+                self.feed
+                    .fresh(Instant::now(), deadline)
+                    .await
+                    .context("no state delta")?;
             }
             if Instant::now() >= deadline {
                 bail!("no state delta")
