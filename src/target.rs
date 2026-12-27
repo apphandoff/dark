@@ -157,7 +157,8 @@ impl Target {
             .or_else(|| a.x.zip(a.y).map(|(x, y)| [x, y]));
         let screen = |[x, y]: [i32; 2]| [x + self.area.x, y + self.area.y];
         if let Some(p) = p {
-            self.ui.pointer(Some(screen(p)), a.op == "drag", true)
+            self.ui
+                .pointer(self.owner.hwnd, Some(screen(p)), a.op == "drag", true)
         }
         if a.op == "type" {
             self.ui.typing()
@@ -167,9 +168,10 @@ impl Target {
             Route::Page(h) => h.dispatch(a, node, cancel).await,
         };
         if result.is_err() {
-            self.ui.pointer(None, false, false)
+            self.ui.pointer(self.owner.hwnd, None, false, false)
         } else if a.op == "drag" {
-            self.ui.pointer(a.to.or(p).map(screen), false, false)
+            self.ui
+                .pointer(self.owner.hwnd, a.to.or(p).map(screen), false, false)
         }
         result
     }

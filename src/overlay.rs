@@ -27,6 +27,7 @@ struct View {
     acting: bool,
     feedback: Option<Instant>,
     point: Option<[i32; 2]>,
+    target: isize,
     typing: bool,
     down: bool,
     hit: Option<Instant>,
@@ -126,10 +127,11 @@ impl Overlay {
             let _ = self.0.tx.try_send(());
         }
     }
-    pub fn pointer(&self, point: Option<[i32; 2]>, down: bool, hit: bool) {
+    pub fn pointer(&self, target: isize, point: Option<[i32; 2]>, down: bool, hit: bool) {
         self.update(|v| {
             v.typing = false;
             v.point = point;
+            v.target = target;
             v.down = down;
             if hit {
                 v.hit = Some(Instant::now())
@@ -388,7 +390,9 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
         previous = now;
         let v = shared.view.lock().unwrap().clone();
         let mut fast = false;
-        if let Some([x, y]) = v.point {
+        if let Some([x, y]) = v.point
+            && unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) as isize == v.target }
+        {
             let p = POINT { x, y };
             let mut dpi = 96;
             unsafe {

@@ -24,7 +24,7 @@ const listen = async server => {
   return server.address().port
 }
 const tick = Date.now()
-let host, agent, relay, site, link, poll, agentCode, fatal
+let probes, host, agent, relay, site, link, poll, agentCode, fatal
 const check = () => {
   if(fs.existsSync(file('failure')))throw Error(fs.readFileSync(file('failure'),'utf8'))
   if(host && host.exitCode!==null)throw Error('Surface stopped')
@@ -160,9 +160,12 @@ async function run(){
     const d=await snapshot()
     return mode==='canvas'?d.documents[0].nodes.nodeName.some(i=>d.strings[i]==='CANVAS'):readback(d).draft===''
   },15000)
+  const resources=(await link.call('Page.getResourceTree')).frameTree.resources
+  const scripts=resources.filter(r=>r.type==='Script').map(r=>new URL(r.url).pathname).sort()
+  save('fixture.json',{scripts,viewport:[960,840]})
   await photo('before.png')
   if(mode==='todo')observe(readback(await snapshot()))
-  const env={...process.env,DARK_TRACE_PID:String(host.pid),DARK_TRACE_HWND:hwnd,DARK_TRACE:file('live')}
+  const env={...process.env,DARK_TARGET_PID:String(host.pid),DARK_TARGET_HWND:hwnd,DARK_TRACE:file('live')}
   for(const k of ['DARK_TEXT','DARK_MIC','DARK_CDP_WS','DARK_UIA_PROFILE','DARK_TRIAL_STOP'])delete env[k]
   if(mode==='profile')env.DARK_UIA_PROFILE='1'
   else{
@@ -174,7 +177,11 @@ async function run(){
   check()
   delete env.DARK_IDLE_PROBE
   if(mode==='todo')env.DARK_IDLE_PROBE='1'
-  agent=spawn(path.join(root,'dark.exe'),[],{cwd:root,env,windowsHide:true,stdio:'ignore'})
+  probes=require('./watch.cjs').watch(root,file)
+  const fd=fs.openSync(file('debugger.log'),'w')
+  try{
+    agent=spawn(probes.cdb,probes.args,{cwd:root,env,windowsHide:true,stdio:['ignore',fd,fd]})
+  }finally{fs.closeSync(fd)}
   const running=onceWithChecks(agent)
   if(mode==='todo'){
     await until(()=>agent.exitCode!==null||fs.existsSync(file('live/probe')),30000)
@@ -219,6 +226,12 @@ function score(){
   const raw=fs.existsSync(file('cursor.csv'))?fs.readFileSync(file('cursor.csv'),'utf8'):''
   const result=require('./cursor.cjs').measurement(raw,agentCode,fatal)
   const {maxDelta}=result
+  try{
+    result.cursorMutatorCalls=require('./watch.cjs').verifyWatch(fs.readFileSync(file('debugger.log'),'utf8'),probes.addresses)
+  }catch(e){
+    result.watchError=e.message
+    result.eligible=false
+  }
   if(mode!=='profile'){
     try{
       const raw=fs.readFileSync(file('live/wire.jsonl'),'utf8')
@@ -250,6 +263,7 @@ function score(){
       result.eligible=result.workflow&&result.idleFrames===0&&result.blinks>=2&&result.idleMs>=5000&&result.audioWaits===0
     }
   }
+  if(mode!=='profile')result.eligible=!!(result.eligible && result.foreground && maxDelta===0 && result.cursorMutatorCalls===0 && result.audioWaits===0 && result.totalTokens<=65000 && result.images>0 && !result.auditError)
   save('score.json',result)
   console.log(JSON.stringify(result))
   if(result.eligible===false||result.agentCode!==0||!result.foreground)process.exitCode=1

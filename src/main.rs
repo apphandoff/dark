@@ -35,12 +35,17 @@ async fn start() -> Result<()> {
         (text.is_none() && !profile) || trace.is_some(),
         "Trial requires isolated target"
     );
-    let pinned = if trace.is_some() {
-        let hwnd = env("DARK_TRACE_HWND").context("Missing target")?.parse()?;
+    let page = env("DARK_CDP_WS");
+    let pinned = if trace.is_some() || page.is_some() {
+        let hwnd = env("DARK_TARGET_HWND")
+            .or_else(|| trace.as_ref().and_then(|_| env("DARK_TRACE_HWND")))
+            .context("Missing target")?
+            .parse()?;
         let owner = Owner::of(hwnd).context("Target unavailable")?;
         ensure!(
             owner.pid
-                == env("DARK_TRACE_PID")
+                == env("DARK_TARGET_PID")
+                    .or_else(|| trace.as_ref().and_then(|_| env("DARK_TRACE_PID")))
                     .context("Missing process")?
                     .parse::<u32>()?,
             "Wrong process"
@@ -61,14 +66,7 @@ async fn start() -> Result<()> {
         watch.stop();
         exit.notify_one()
     });
-    let open = |owner, area| {
-        Target::open(
-            owner,
-            area,
-            pinned.and_then(|_| env("DARK_CDP_WS")),
-            ui.clone(),
-        )
-    };
+    let open = |owner, area| Target::open(owner, area, page.clone(), ui.clone());
     if profile {
         let (owner, area) = pinned.context("Profile requires target")?;
         let mut target = open(owner, area).await?;
