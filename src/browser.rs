@@ -1,4 +1,5 @@
 use crate::{
+    access::Drag,
     desktop::Area,
     surface::{Action, Node},
 };
@@ -22,6 +23,7 @@ type Point = [i32; 2];
 pub struct Browser {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     seq: u64,
+    events: usize,
     area: Area,
     scale: f64,
     epoch: u64,
@@ -51,6 +53,7 @@ impl Browser {
         let mut page = Self {
             socket,
             seq: 0,
+            events: 0,
             area,
             scale: 1.,
             epoch: 0,
@@ -89,6 +92,9 @@ impl Browser {
                 }
                 if let Some(e) = msg.get("error") {
                     bail!("Browser {method}: {}", e["message"])
+                }
+                if method.starts_with("Input.dispatch") {
+                    self.events += 1;
                 }
                 return Ok(msg["result"].take());
             }
@@ -160,27 +166,27 @@ impl Browser {
             running(cancel)?;
             let mut last = point;
             let result = async {
+                let start = Instant::now();
                 self.mouse("mousePressed", point, count, 0).await?;
                 if let Some(end) = end {
-                    let start = Instant::now();
-                    let ticks = if ms > 0 { ms.div_ceil(8).max(2) } else { 3 };
-                    for i in 1..=ticks {
-                        if ms > 0 {
-                            tokio::time::sleep_until(start + Duration::from_millis(i * ms / ticks))
-                                .await;
+                    let mut drag = Drag::new(point, end, ms);
+                    while let Some(due) = drag.due() {
+                        running(cancel)?;
+                        if start.elapsed() < due {
+                            tokio::time::sleep_until(start + due).await;
                         }
                         running(cancel)?;
-                        let t = i as f64 / ticks as f64;
-                        last = std::array::from_fn(|k| {
-                            (point[k] as f64 + (end[k] - point[k]) as f64 * t).round() as i32
-                        });
-                        self.mouse("mouseMoved", last, count, 0).await?;
+                        let next = drag.sample(start.elapsed());
+                        self.mouse("mouseMoved", next, count, 0).await?;
+                        last = next;
                     }
                 }
                 Ok::<_, anyhow::Error>(())
             }
             .await;
-            self.mouse("mouseReleased", last, count, 0).await?;
+            self.mouse("mouseReleased", last, count, 0)
+                .await
+                .context("Mouse release failed")?;
             result?;
         }
         Ok(())
@@ -210,6 +216,17 @@ impl Browser {
         self.key(key, flags, None).await
     }
     pub async fn dispatch(
+        &mut self,
+        a: &Action,
+        node: Option<&Node>,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        self.events = 0;
+        self.send(a, node, cancelled)
+            .await
+            .with_context(|| format!("events_applied={}", self.events))
+    }
+    async fn send(
         &mut self,
         a: &Action,
         node: Option<&Node>,
@@ -279,6 +296,7 @@ impl Browser {
                         running(cancelled)?;
                         self.chord("Ctrl+a").await?;
                         if text.is_empty() {
+                            running(cancelled)?;
                             return self.chord("Backspace").await;
                         }
                     }
@@ -607,6 +625,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_mid_drag_releases_on_the_same_socket() {
+        interrupted_drag(false).await
+    }
+
+    #[tokio::test]
+    async fn failed_move_counts_only_accepted_events_and_releases_at_last_contact() {
+        interrupted_drag(true).await
+    }
+
+    async fn interrupted_drag(reject_move: bool) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -618,24 +645,37 @@ mod tests {
             let mut events = Vec::new();
             while let Some(Ok(msg)) = socket.next().await {
                 let msg: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+                let mut response = json!({"id":msg["id"],"result":{}});
                 if msg["method"] == "Input.dispatchMouseEvent" {
                     let kind = msg["params"]["type"].as_str().unwrap();
-                    if kind == "mousePressed" {
+                    if !reject_move && kind == "mousePressed" {
                         cancel.store(true, Ordering::Release)
+                    }
+                    if reject_move && kind == "mouseMoved" && msg["params"]["buttons"] == 1 {
+                        response = json!({"id":msg["id"],"error":{"message":"move rejected"}})
+                    }
+                    if kind == "mouseReleased" {
+                        assert_eq!(msg["params"]["x"], 5.0);
+                        assert_eq!(msg["params"]["y"], 5.0);
                     }
                     events.push(kind.to_owned());
                 }
                 socket
-                    .send(Message::Text(
-                        json!({"id":msg["id"],"result":{}}).to_string().into(),
-                    ))
+                    .send(Message::Text(response.to_string().into()))
                     .await
                     .unwrap();
-                if events.len() >= 3 {
+                if events.last().is_some_and(|kind| kind == "mouseReleased") {
                     break;
                 }
             }
-            assert_eq!(events, ["mouseMoved", "mousePressed", "mouseReleased"]);
+            if reject_move {
+                assert_eq!(
+                    events,
+                    ["mouseMoved", "mousePressed", "mouseMoved", "mouseReleased"]
+                );
+            } else {
+                assert_eq!(events, ["mouseMoved", "mousePressed", "mouseReleased"]);
+            }
         };
         let hand = async {
             let mut browser = Browser::connect(
@@ -649,12 +689,15 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(
-                browser
-                    .gesture([5, 5], Some([110, 110]), 0, false, &cancel)
-                    .await
-                    .is_err()
-            );
+            let drag = Action {
+                op: "drag".into(),
+                x: Some(5),
+                y: Some(5),
+                to: Some([110, 110]),
+                ..Default::default()
+            };
+            let e = browser.dispatch(&drag, None, &cancel).await.unwrap_err();
+            assert!(e.to_string().contains("events_applied=3"), "{e:#}");
         };
         tokio::join!(peer, hand);
     }

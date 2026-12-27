@@ -26,6 +26,46 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+pub(crate) struct Drag {
+    start: [i32; 2],
+    end: [i32; 2],
+    duration: Duration,
+    due: Option<Duration>,
+}
+
+impl Drag {
+    const FRAME: Duration = Duration::from_millis(16);
+    pub fn new(start: [i32; 2], end: [i32; 2], ms: u64) -> Self {
+        let duration = if ms == 0 {
+            Self::FRAME * 3
+        } else {
+            Duration::from_millis(ms).max(Self::FRAME * 2)
+        };
+        Self {
+            start,
+            end,
+            duration,
+            due: Some(Self::FRAME),
+        }
+    }
+    pub fn due(&self) -> Option<Duration> {
+        self.due
+    }
+    pub fn sample(&mut self, elapsed: Duration) -> [i32; 2] {
+        let first = self.due == Some(Self::FRAME);
+        if !first && elapsed + Self::FRAME / 2 >= self.duration {
+            self.due = None;
+            return self.end;
+        }
+        self.due = Some(elapsed + Self::FRAME);
+        let t = elapsed.as_secs_f64() / self.duration.as_secs_f64();
+        let t = if first { t.min(0.5) } else { t };
+        std::array::from_fn(|i| {
+            (self.start[i] as f64 + (self.end[i] - self.start[i]) as f64 * t).round() as i32
+        })
+    }
+}
+
 struct Apartment;
 impl Drop for Apartment {
     fn drop(&mut self) {
@@ -311,6 +351,18 @@ impl Access {
         node: Option<&Node>,
         cancelled: &AtomicBool,
     ) -> Result<()> {
+        let events = std::cell::Cell::new(0);
+        self.send(a, node, cancelled, &events)
+            .with_context(|| format!("events_applied={}", events.get()))
+    }
+
+    fn send(
+        &mut self,
+        a: &Action,
+        node: Option<&Node>,
+        cancelled: &AtomicBool,
+        events: &std::cell::Cell<usize>,
+    ) -> Result<()> {
         live(cancelled)?;
         self.validate()?;
         ensure!(a.id.is_none() || node.is_some(), "Expired UIA handle");
@@ -397,6 +449,7 @@ impl Access {
                 "Window input failed: {}",
                 std::io::Error::last_os_error()
             );
+            events.set(events.get() + 1);
             Ok(())
         };
         live(cancelled)?;
@@ -462,30 +515,27 @@ impl Access {
                 mouse(WM_LBUTTONDOWN, 1, p)?;
                 let result = (|| -> Result<()> {
                     if let Some(to) = end {
-                        let from = p;
-                        let steps =
-                            ((to.x - from.x).abs().max((to.y - from.y).abs()) / 4).clamp(1, 256);
-                        let duration = Duration::from_millis(a.ms.unwrap_or(0).min(5000));
-                        let clock = Instant::now();
-                        for i in 1..=steps {
-                            let due = clock + duration.mul_f64(i as f64 / steps as f64);
-                            while Instant::now() < due {
+                        let mut drag = Drag::new([p.x, p.y], [to.x, to.y], a.ms.unwrap_or(0));
+                        let start = Instant::now();
+                        while let Some(due) = drag.due() {
+                            while start.elapsed() < due {
                                 live(cancelled)?;
                                 thread::park_timeout(
-                                    (due - Instant::now()).min(Duration::from_millis(4)),
+                                    due.saturating_sub(start.elapsed())
+                                        .min(Duration::from_millis(4)),
                                 );
                             }
                             live(cancelled)?;
-                            p = POINT {
-                                x: from.x + (to.x - from.x) * i / steps,
-                                y: from.y + (to.y - from.y) * i / steps,
-                            };
-                            mouse(WM_MOUSEMOVE, 1, p)?;
+                            let [x, y] = drag.sample(start.elapsed());
+                            let next = POINT { x, y };
+                            mouse(WM_MOUSEMOVE, 1, next)?;
+                            p = next;
                         }
                     }
                     Ok(())
                 })();
-                result.and(mouse(WM_LBUTTONUP, 0, p))?;
+                mouse(WM_LBUTTONUP, 0, p).context("Mouse release failed")?;
+                result?;
                 if a.op == "double" {
                     live(cancelled)?;
                     mouse(WM_LBUTTONDBLCLK, 1, p)?;
@@ -591,6 +641,17 @@ mod tests {
             .is_err()
         );
         assert_eq!(other, 1);
+    }
+    #[test]
+    fn drag_skips_stale_samples_and_preserves_the_endpoint() {
+        let mut drag = Drag::new([0, 0], [96, 192], 96);
+        assert_eq!(drag.due(), Some(Duration::from_millis(16)));
+        assert_eq!(drag.sample(Duration::from_millis(16)), [16, 32]);
+        assert_eq!(drag.due(), Some(Duration::from_millis(32)));
+        assert_eq!(drag.sample(Duration::from_millis(65)), [65, 130]);
+        assert_eq!(drag.due(), Some(Duration::from_millis(81)));
+        assert_eq!(drag.sample(Duration::from_millis(156)), [96, 192]);
+        assert_eq!(drag.due(), None);
     }
     #[test]
     fn windows_key_aliases() {
