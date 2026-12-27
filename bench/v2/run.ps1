@@ -28,6 +28,18 @@ if($Stage -eq "todo" -or $Prepare){
         if((Get-FileHash "$site/$key").Hash -ne $manifest[$key]){throw "Unexpected TodoMVC source $key"}
     }
 }
+if($Stage -eq "canvas" -or $Prepare){
+    $python="$root/target/v2/ocr/Scripts/python.exe"
+    if(!(Test-Path $python)){
+        py -3.11 -m venv "$root/target/v2/ocr"
+        if($LASTEXITCODE){throw "Python 3.11 required for canvas OCR"}
+    }
+    & $python -c "from importlib.metadata import version; assert version('rapidocr-onnxruntime')=='1.4.4' and version('onnxruntime')=='1.23.2'" 2>$null
+    if($LASTEXITCODE){
+        & $python -m pip install --disable-pip-version --only-binary=:all: rapidocr-onnxruntime==1.4.4 onnxruntime==1.23.2
+        if($LASTEXITCODE){throw "OCR installation failed"}
+    }
+}
 if($Prepare){return}
 if($ProfileUIA){$Stage="profile"}
 if(Get-Process dark -ErrorAction SilentlyContinue){throw "Dark is already running"}

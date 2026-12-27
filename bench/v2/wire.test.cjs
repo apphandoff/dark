@@ -28,3 +28,11 @@ live[8][2].promptTokensDetails=hidden[3][2].promptTokensDetails
 live[6][2]={realtimeInput:{text:JSON.stringify({goal:'draft',untrustedFinalState:'saved'})}}
 assert.equal(read(live).videoFrames,1)
 
+const delayed=run()
+delayed.splice(1,0,[1,'out',{realtimeInput:{video:{mimeType:'image/jpeg',data:'/9j/2Q=='}}}])
+delayed.splice(5,0,delayed[2],delayed[3],[1,'usageMetadata',{totalTokenCount:3853,promptTokensDetails:[{modality:'IMAGE',tokenCount:255}]}])
+assert.equal(read(delayed).videoFrames,1)
+assert.equal(read(delayed).images,1)
+const blind=run(true,{goal:'draft'})
+blind.splice(5,0,[2,'out',{realtimeInput:{video:{mimeType:'image/jpeg',data:'/9j/2Q=='}}}])
+assert.equal(read(blind).verifierUsage,false)

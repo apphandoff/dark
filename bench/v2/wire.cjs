@@ -45,6 +45,7 @@ function audit(raw,prompt,archive=()=>{}){
         assert.equal(session.turns.length,0)
         assert(Object.keys(context).every(k=>['goal','untrustedFinalState'].includes(k)),'Actor information in audit')
         assert(context.untrustedFinalState||session.video,'Empty verification')
+        session.visual=!context.untrustedFinalState
       }
       session.turns.push(session.video)
       session.video=0
@@ -63,10 +64,13 @@ function audit(raw,prompt,archive=()=>{}){
       const frames=session.turns[session.usage.length]
       assert(Number.isSafeInteger(frames),'Unmatched API usage')
       const imageTokens=(v.promptTokensDetails||[]).filter(p=>['IMAGE','VIDEO'].includes(p.modality)).reduce((s,p)=>s+p.tokenCount,0)
-      if(imageTokens>0)assert(frames>0,'Image receipt without video')
-      if(!frames)assert.equal(imageTokens,0,'Unaccounted image receipt')
+      const available=frames+(session.pending??0)
+      if(imageTokens>0)assert(available>0,'Image receipt without video')
+      session.pending=imageTokens?0:available
+      if(imageTokens)images++
+
       session.usage.push(v)
-      rows.push({kind:session.verify?'verify':'actor',images:imageTokens>0?frames:0,usage:v})
+      rows.push({kind:session.verify?'verify':'actor',images:imageTokens>0?1:0,videoFrames:frames,usage:v})
       uncached+=count-cache
       totalTokens+=count
       if(!session.verify)actor+=count-cache
@@ -75,7 +79,7 @@ function audit(raw,prompt,archive=()=>{}){
   for(const session of sessions.values()){
     assert.equal(session.turns.length,session.usage.length,'Missing API usage')
   }
-  const verified=last?.verify===true&&last.calls.length===1&&last.calls[0].args?.pass===true&&last.usage.length===1
+  const verified=last?.verify===true&&last.calls.length===1&&last.calls[0].args?.pass===true&&last.usage.length===1&&(!last.visual||rows.at(-1).images===1)
   return {rows,metrics:{actor,uncached,images,videoFrames,totalTokens,audioWaits,verifierUsage:verified}}
 }
 module.exports={audit}

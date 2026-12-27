@@ -232,7 +232,7 @@ function score(){
       result.eligible=false
     }
     if(!fatal&&mode==='canvas'){
-      const grade=spawnSync('python',[path.join(__dirname,'rubric.py'),dir],{stdio:'inherit',windowsHide:true})
+      const grade=spawnSync(path.join(root,'target/v2/ocr/Scripts/python.exe'),[path.join(__dirname,'rubric.py'),dir],{stdio:'inherit',windowsHide:true})
       const visual=JSON.parse(fs.readFileSync(file('visual.json'),'utf8'))
       result.exactLabels=Object.keys(visual.nodes).filter(k=>visual.nodes[k].length===1)
       result.connectors=visual.connectors

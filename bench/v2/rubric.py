@@ -1,6 +1,6 @@
 import sys
 import json
-import subprocess
+from rapidocr_onnxruntime import RapidOCR
 from pathlib import Path
 
 import cv2
@@ -23,23 +23,19 @@ def inspect(folder):
         if pixels < .48*w*h or pixels > .38*width*height:
             continue
         areas[i] = [x,y,w,h]
+    reader=RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+    texts, confidence = {}, {}
+    for i,(x,y,w,h) in areas.items():
+        candidates=[]
+        for pad in sorted({4, min(9,h//5), min(13,h//4)}):
+            region=src[y+pad:y+h-pad,x+pad:x+w-pad]
+            result,_=reader(region,use_det=False,use_cls=False)
+            if result:
+                candidates.append((result[0][1],result[0][0].strip()))
+        score,word=max(candidates,default=(0,''))
+        confidence[i]=score
+        texts[i]=word if score>=.85 else ''
     labels = json.loads((folder / 'task.json').read_text())['names']
-    board = np.full((max(1,len(areas))*126,768),255,np.uint8)
-    for row,(i,(x,y,w,h)) in enumerate(areas.items()):
-        region = gray[y:y+h,x:x+w].copy()
-        region[:2,:] = region[-2:,:] = region[:,:2] = region[:,-2:] = 255
-        scale = min(680/w, 106/h, 4.0)
-        img = cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        a = row*126+(126-img.shape[0])//2
-        board[a:a+img.shape[0],40:40+img.shape[1]]=img
-    cv2.imwrite(str(folder / 'interiors.png'), board)
-    if len(areas) <= 30:
-        words = json.loads(subprocess.check_output(['powershell.exe','-NoProfile','-File',str(Path(__file__).with_name('ocr.ps1')), str(folder / 'interiors.png')], text=True))
-    else:
-        words = []
-    texts = {}
-    for row,i in enumerate(areas):
-        texts[i] = ' '.join(word['text'] for word in words if int((word['y']+.5*word['height'])/126)==row)
     nodes = {name:[areas[i] for i in areas if texts[i]==name] for name in labels}
     exact = len(nodes)==3 and all(len(matches)==1 for matches in nodes.values())
     links = []
@@ -65,7 +61,7 @@ def inspect(folder):
                 overlay[yy,xx]=(34,68,252)
     cv2.imwrite(str(folder / 'graded.png'),overlay)
     correct = exact and all(pair in links for pair in [labels[:2],labels[1:]])
-    report = dict(areas=areas,texts=texts,nodes=nodes,connectors=links,correct=correct)
+    report = dict(areas=areas,confidence=confidence,texts=texts,nodes=nodes,connectors=links,correct=correct)
     (folder / 'visual.json').write_text(json.dumps(report, indent=2))
     return correct
 

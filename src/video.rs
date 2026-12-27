@@ -10,10 +10,12 @@ use tokio::{
     time::{Duration, Instant, sleep_until},
 };
 
+pub const CADENCE: Duration = Duration::from_millis(500);
 type Command = (Option<Sample>, Value, oneshot::Sender<Result<()>>);
 pub struct Live {
     tx: mpsc::Sender<Command>,
     pub reader: Reader,
+    monitor: watch::Receiver<Option<Sample>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Live {
@@ -43,6 +45,7 @@ impl Live {
     ) -> Self {
         let (tx, mut commands) = mpsc::channel::<Command>(1);
         let Socket(mut writer, reader) = socket;
+        let monitor = feed.clone();
         let task = tokio::spawn(async move {
             let mut prior = None;
             let mut next = Instant::now();
@@ -54,7 +57,7 @@ impl Live {
                         let sent=async{
                             if let Some(sample)=sample{
                                 update(&mut writer,&mut prior,sample).await?;
-                                next=Instant::now()+Duration::from_millis(500);
+                                next=Instant::now()+CADENCE;
                             }
                             if msg.is_null(){writer.barrier().await?;}else{writer.send(msg).await?;}
                             Ok(())
@@ -72,22 +75,45 @@ impl Live {
                                 break;
                             }
                         }
-                        next=Instant::now()+Duration::from_millis(500);
+                        next=Instant::now()+CADENCE;
                     }
                 }
             }
         });
-        Self { tx, reader, task }
+        Self {
+            tx,
+            reader,
+            task,
+            monitor,
+        }
     }
-    pub async fn prime(&mut self, frame: Option<Sample>) -> Result<()> {
+    pub async fn check_stream(&mut self, frame: &Sample, until: Instant) -> Result<()> {
+        while Instant::now() < until {
+            match tokio::time::timeout_at(until, self.monitor.changed()).await {
+                Ok(updated) => {
+                    updated.context("Window stream stopped")?;
+                    if let Some(current) = self.monitor.borrow_and_update().as_ref() {
+                        anyhow::ensure!(
+                            current.at <= frame.at || !current.changed(frame),
+                            "Window changed during video startup"
+                        );
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+    pub async fn prime(&mut self, frame: Option<Sample>) -> Result<Instant> {
         self.send(frame, Value::Null).await?;
+        let uploaded = Instant::now();
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let (_, msg) = tokio::time::timeout_at(until, self.reader.read())
                 .await
                 .context("Video transport acknowledgement")??;
             if msg["frameAck"] == true {
-                return Ok(());
+                return Ok(uploaded);
             }
             if let Some(o) = msg.as_object() {
                 crate::config::trace("prelude", &json!(o.keys().collect::<Vec<_>>()))?;

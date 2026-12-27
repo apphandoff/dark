@@ -149,6 +149,11 @@ pub async fn run(
             )
         };
         ensure!(permit.active(), "Interrupted");
+        if reply["unseen"] == true {
+            job.stagnant += 1;
+            ensure!(job.stagnant < 3, "No image in model input");
+            continue;
+        }
         if let Some(s) = reply["feedback"].as_str().filter(|v| !v.is_empty()) {
             config::log("model-feedback", s);
             target.ui.feedback()
@@ -160,7 +165,6 @@ pub async fn run(
         let expanded = crate::surface::expand(lines)?;
         let lines = expanded.as_slice();
         if lines.is_empty() && (reply["done"] == true || reply["audit"] == true) {
-            claims += 1;
             let (turn, seen) = if let Some(turn) = audit {
                 (turn, seen)
             } else {
@@ -169,6 +173,13 @@ pub async fn run(
             };
             let verdict = tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.verify(turn,&job.goal,&seen)=>r?};
             ensure!(permit.active(), "Interrupted");
+            if verdict["unseen"] == true {
+                job.stagnant += 1;
+                ensure!(job.stagnant < 3, "Verifier received no image");
+                final_batch = true;
+                continue;
+            }
+            claims += 1;
             let reason = verdict["reason"]
                 .as_str()
                 .context("Verifier omitted finding")?;
