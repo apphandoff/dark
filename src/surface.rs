@@ -83,7 +83,17 @@ impl View {
 pub fn expand(lines: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
     let mut out = Vec::new();
     for step in lines {
-        if step["op"] == "series"
+        if step["op"] == "edit" {
+            ensure!(
+                step["x"].is_i64() && step["y"].is_i64() && step["text"].is_string(),
+                "Edit requires point and text"
+            );
+            out.push(serde_json::json!({"op":"double","x":step["x"],"y":step["y"]}));
+            out.push(serde_json::json!({"op":"type","text":step["text"]}));
+            if let Some(key) = step["key"].as_str().filter(|k| !k.is_empty()) {
+                out.push(serde_json::json!({"op":"press","key":key}));
+            }
+        } else if step["op"] == "series"
             || step["op"] == "type" && (step.get("key").is_some() || step.get("values").is_some())
         {
             let key = step["key"].as_str().filter(|s| !s.trim().is_empty());

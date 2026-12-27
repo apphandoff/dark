@@ -142,6 +142,7 @@ impl Access {
                 UIA_AutomationIdPropertyId,
                 UIA_IsOffscreenPropertyId,
                 UIA_IsEnabledPropertyId,
+                UIA_HasKeyboardFocusPropertyId,
                 UIA_IsPasswordPropertyId,
                 UIA_ValueValuePropertyId,
                 UIA_ToggleToggleStatePropertyId,
@@ -242,6 +243,7 @@ impl Access {
                 }
                 let key = identity(el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId)?)?;
                 let enabled = el.CachedIsEnabled()?.as_bool();
+                let focused = el.CachedHasKeyboardFocus()?.as_bool();
                 ensure!(
                     elements.insert(key.clone(), el).is_none(),
                     "Duplicate UIA identity"
@@ -255,7 +257,11 @@ impl Access {
                     },
                     name: name.chars().take(240).collect(),
                     value,
-                    flags: String::new(),
+                    flags: if focused {
+                        "focused=true".into()
+                    } else {
+                        String::new()
+                    },
                     point: Some(point),
                 });
             }

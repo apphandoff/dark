@@ -11,7 +11,27 @@ use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::{Duration, Instant, timeout_at};
 
+fn editor(view: &View) -> Option<(u64, &Node)> {
+    view.nodes
+        .iter()
+        .find(|(_, n)| {
+            n.flags.split_whitespace().any(|f| f == "focused=true")
+                && matches!(
+                    n.role.as_str(),
+                    "textbox" | "searchbox" | "combobox" | "spinbutton" | "edit" | "document"
+                )
+        })
+        .map(|(id, n)| (*id, n))
+}
 fn semantic_delta(before: &View, next: &View, action: &Action) -> bool {
+    if action.op == "type" && action.id.is_none() {
+        return editor(before).is_some_and(|(id, old)| {
+            next.nodes.get(&id).is_some_and(|new| {
+                old.value != new.value
+                    && action.text.as_ref().is_some_and(|t| new.value.contains(t))
+            })
+        });
+    }
     if before.nodes == next.nodes && before.canvas == next.canvas {
         return false;
     }
@@ -149,9 +169,28 @@ impl Target {
         result
     }
     pub async fn step(&mut self, before: &View, a: &Action, cancel: &AtomicBool) -> Result<View> {
+        let refreshed;
+        let before = if a.op == "type" && a.id.is_none() && editor(before).is_none() {
+            let until = Instant::now() + Duration::from_secs(2);
+            refreshed = timeout_at(until, async {
+                loop {
+                    ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
+                    let current = self.read().await?;
+                    if editor(&current).is_some() {
+                        return Ok::<_, anyhow::Error>(current);
+                    }
+                    tokio::time::sleep(Duration::from_millis(24)).await;
+                }
+            })
+            .await
+            .context("No focused editor. Open an editor before typing.")??;
+            &refreshed
+        } else {
+            before
+        };
         let node = before.target(a)?;
         let old = self.feed.latest();
-        let visual = before.canvas || a.x.is_some();
+        let visual = a.op != "type" && (before.canvas || a.x.is_some());
         let start = Instant::now();
         self.ui.acting(true);
         let result = self.send(a, node, cancel).await;
@@ -170,7 +209,6 @@ impl Target {
             let mut pixels = false;
             if !semantic
                 && visual
-                && !(a.op == "type" && a.id.is_some())
                 && let Some(prev) = &old
             {
                 let end = deadline.min(Instant::now() + Duration::from_millis(100));
@@ -242,4 +280,28 @@ fn observations_before_a_connection_or_quota_wait_are_retired() {
     assert!(!seen.fresh_for(ready));
     seen.started = ready;
     assert!(seen.fresh_for(ready));
+}
+
+#[test]
+fn tool_state_is_not_evidence_of_typed_text() {
+    let mut r = Registry::default();
+    let node = |role: &str, flags: &str, v: &str| Node {
+        key: "1".into(),
+        role: role.into(),
+        name: "".into(),
+        flags: flags.into(),
+        value: v.into(),
+        point: Some([10, 10]),
+    };
+    let before = r.update(vec![node("button", "pressed=false", "")], true);
+    let after = r.update(vec![node("button", "pressed=true", "")], true);
+    let edit = Action {
+        op: "type".into(),
+        text: Some("queue".into()),
+        ..Default::default()
+    };
+    assert!(!semantic_delta(&before, &after, &edit));
+    let field = r.update(vec![node("textbox", "focused=true", "")], true);
+    let typed = r.update(vec![node("textbox", "focused=true", "queue")], true);
+    assert!(semantic_delta(&field, &typed, &edit));
 }
