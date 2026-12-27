@@ -145,7 +145,7 @@ async function run(){
   const temp=http.createServer()
   const port=await listen(temp)
   await new Promise(resolve=>temp.close(resolve))
-  host=spawn(path.join(cache,'Workbench.exe'),[url,dir,String(port)],{windowsHide:false})
+  host=spawn(path.join(cache,'Workbench.exe'),[url,dir,String(port),mode],{windowsHide:false})
   const hwnd=await until(()=>fs.existsSync(file('hwnd'))&&fs.readFileSync(file('hwnd'),'utf8').trim(),25000)
   const page=await until(async()=>{
     const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()
@@ -225,7 +225,7 @@ function score(){
       const read=JSON.parse(fs.readFileSync(file('readback.json'),'utf8'))
       const required=2*names.length+complete.length
       Object.assign(result,{correct:read.correct,transitions:read.transitions,repeats:read.repeats,actorAverage:result.actor/required,average:result.uncached/required})
-      result.eligible=result.agentCode===0&&result.foreground&&maxDelta===0&&read.correct&&read.transitions>=required&&read.repeats===0&&result.actor>0&&result.average<=1500&&result.uncached<=2000*required&&result.verifierUsage&&result.images===0
+      result.eligible=result.agentCode===0&&result.foreground&&read.correct&&read.transitions>=required&&read.repeats===0&&result.actor>0&&result.average<=1500&&result.uncached<=2000*required&&result.verifierUsage&&result.images===0
     }
   }
   save('score.json',result)

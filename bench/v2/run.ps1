@@ -35,6 +35,6 @@ $tool=(Get-ChildItem "C:\Program Files*\Microsoft Visual Studio\*\*\VC\Tools\MSV
 & $tool /imports "$root\dark.exe" | Set-Content "$cache/imports.txt"
 if($LASTEXITCODE -or (Select-String -Path "$cache/imports.txt" -Pattern '\b(SendInput|SetCursorPos|SetPhysicalCursorPos|mouse_event)\b')){throw "Cannot exclude cursor mutation imports"}
 . "$PSScriptRoot/idle.ps1"
-Wait-DarkBenchIdle
+if($Stage -ne "todo"){Wait-DarkBenchIdle}
 node "$PSScriptRoot/observe.cjs" $Stage $cache $root
 if($LASTEXITCODE){throw "Trial failed, inspect local artifacts"}

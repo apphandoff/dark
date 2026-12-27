@@ -6,6 +6,23 @@ using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using Microsoft.Web.WebView2.WinForms;
 class Workbench : Form {
+    readonly bool background;
+    readonly IntPtr original;
+    const int WS_EX_NOACTIVATE=0x08000000;
+    const uint SWP_NOACTIVATE=0x0010;
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
+    protected override bool ShowWithoutActivation {get{return background;}}
+    protected override CreateParams CreateParams {
+        get {
+            var style=base.CreateParams;
+            if(background)style.ExStyle|=WS_EX_NOACTIVATE;
+            return style;
+        }
+    }
+    protected override void OnLoad(EventArgs e){
+        base.OnLoad(e);
+        if(background&&!SetWindowPos(Handle,new IntPtr(1),0,0,0,0,SWP_NOACTIVATE|3))throw new InvalidOperationException("Cannot place background target");
+    }
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point p);
@@ -43,10 +60,12 @@ class Workbench : Form {
             } while(!done);
         }
     }
-    Workbench(string url,string folder,int port) {
+    Workbench(string url,string folder,int port,bool background) {
+        this.background=background;
+        original=GetForegroundWindow();
         path=folder;
         Text="Target";StartPosition=FormStartPosition.Manual;FormBorderStyle=FormBorderStyle.None; AutoScaleMode=AutoScaleMode.None;
-        Bounds=new Rectangle(0,160,960,840);TopMost=true;
+        Bounds=new Rectangle(0,160,960,840);TopMost=!background;ShowInTaskbar=!background;
         marker.Text="Observer";marker.FormBorderStyle=FormBorderStyle.None;
         marker.StartPosition=FormStartPosition.Manual;marker.AutoScaleMode=AutoScaleMode.None;
         marker.Bounds=new Rectangle(10,70,340,55);marker.TopMost=true;
@@ -74,10 +93,15 @@ class Workbench : Form {
                         File.WriteAllText(Path.Combine(path,"failure"),"Navigation or layout failed "+e.WebErrorStatus);
                         Close();return;
                     }
-                    marker.Show();
-                    var focus=marker.Handle;
-                    if(!TryActivateMarker(focus)){
-                        File.WriteAllText(Path.Combine(path,"failure"),"Observer not in foreground");Close();return;
+                    var focus=original;
+                    if(!background){
+                        marker.Show();
+                        focus=marker.Handle;
+                        if(!TryActivateMarker(focus)){
+                            File.WriteAllText(Path.Combine(path,"failure"),"Observer not in foreground");Close();return;
+                        }
+                    }else if(focus==IntPtr.Zero||GetForegroundWindow()!=focus||focus==Handle){
+                        File.WriteAllText(Path.Combine(path,"failure"),"Original foreground changed");Close();return;
                     }
                     new Thread(()=>Poll(focus)).Start();
                     File.WriteAllText(Path.Combine(path,"hwnd"),Handle.ToInt64().ToString());
@@ -89,6 +113,6 @@ class Workbench : Form {
     }
     [STAThread] static void Main(string[] args) {
         SetProcessDpiAwarenessContext((IntPtr)(-4));Application.EnableVisualStyles();
-        Application.Run(new Workbench(args[0],args[1],int.Parse(args[2])));
+        Application.Run(new Workbench(args[0],args[1],int.Parse(args[2]),args[3]=="todo"));
     }
 }
