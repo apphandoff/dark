@@ -8,6 +8,7 @@ using Microsoft.Web.WebView2.WinForms;
 class Workbench : Form {
     readonly IntPtr original;
     const int WS_EX_NOACTIVATE=0x08000000;
+    static readonly IntPtr HWND_TOPMOST=new IntPtr(-1);
     const uint SWP_NOACTIVATE=0x0010;
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
     protected override bool ShowWithoutActivation {get{return true;}}
@@ -20,7 +21,7 @@ class Workbench : Form {
     }
     protected override void OnLoad(EventArgs e){
         base.OnLoad(e);
-        if(!SetWindowPos(Handle,new IntPtr(1),0,0,0,0,SWP_NOACTIVATE|3))throw new InvalidOperationException("Cannot place background target");
+        if(!SetWindowPos(Handle,HWND_TOPMOST,0,0,0,0,SWP_NOACTIVATE|3))throw new InvalidOperationException("Cannot place background target");
     }
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();

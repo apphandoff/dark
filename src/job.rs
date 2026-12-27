@@ -59,6 +59,12 @@ impl Job {
             changes: 0,
         }
     }
+    fn reject_verdict(&mut self) {
+        keep(
+            &mut self.failures,
+            "Final state rejected. Recheck the original request against the current view.".into(),
+        );
+    }
     fn interrupted_plan(&mut self, unissued: &[serde_json::Value]) {
         self.remaining.clear();
         for step in unissued.iter().take(5) {
@@ -174,11 +180,7 @@ pub async fn run(
                 return Ok(reason.to_owned());
             }
             ensure!(claims < 2, "Verification failed: {reason}");
-            keep(&mut job.remaining, reason.to_owned());
-            keep(
-                &mut job.failures,
-                format!("Verification rejected: {reason}"),
-            );
+            job.reject_verdict();
             continue;
         }
         if lines.is_empty() && reply["look"] == true {
@@ -257,6 +259,17 @@ mod tests {
         ]);
         assert_eq!(job.remaining, ["click", "type heading"]);
         assert!(job.steps.is_empty());
+    }
+    #[test]
+    fn verifier_cannot_introduce_new_instructions_or_content() {
+        let mut job = Job::new("draft".into());
+        job.remaining.push_back("finish".into());
+        job.reject_verdict();
+        assert_eq!(job.remaining, ["finish"]);
+        assert_eq!(
+            job.failures,
+            ["Final state rejected. Recheck the original request against the current view."]
+        );
     }
     #[test]
     fn zero_delta_retires_action_and_stops_batch() {
