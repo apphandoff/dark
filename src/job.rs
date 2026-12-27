@@ -114,6 +114,7 @@ pub async fn run(
     model.reset();
     let mut job = Job::new(goal);
 
+    let mut canvas = target.read().await?.canvas;
     let mut visual = false;
     let mut claims = 0;
     let (w, h) = (target.area.w, target.area.h);
@@ -121,13 +122,25 @@ pub async fn run(
     let mut final_batch = false;
     for ticket in 1..=64 {
         ensure!(permit.active(), "Interrupted");
-        let seen = target.observe(visual).await?;
-        let image = seen.dimensions().is_some();
         let submitted = std::mem::take(&mut final_batch);
-        let reply = if submitted {
-            json!({"audit":true})
+        let pixels = visual || canvas;
+        let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(submitted,pixels)=>t?};
+        let seen = target.observe(visual).await?;
+        canvas = seen.view.canvas;
+        let image = seen.dimensions().is_some();
+        if pixels != image {
+            job.stagnant += 1;
+            ensure!(job.stagnant < 3, "Target switched modes repeatedly");
+            final_batch = submitted;
+            continue;
+        }
+        let (reply, audit) = if submitted {
+            (json!({"audit":true}), Some(turn))
         } else {
-            tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.decide(&job,ticket,&seen)=>r? }
+            (
+                tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.decide(turn,&job,ticket,&seen)=>r?},
+                None,
+            )
         };
         ensure!(permit.active(), "Interrupted");
         if let Some(s) = reply["feedback"].as_str().filter(|v| !v.is_empty()) {
@@ -142,12 +155,13 @@ pub async fn run(
         let lines = expanded.as_slice();
         if lines.is_empty() && (reply["done"] == true || reply["audit"] == true) {
             claims += 1;
-            let seen = if submitted {
-                seen
+            let (turn, seen) = if let Some(turn) = audit {
+                (turn, seen)
             } else {
-                target.observe(visual).await?
+                let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(true,image)=>t?};
+                (turn, target.observe(visual).await?)
             };
-            let verdict = tokio::select! { _=permit.retired()=>bail!("Interrupted"), r=model.verify(&job.goal,&seen)=>r? };
+            let verdict = tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.verify(turn,&job.goal,&seen)=>r?};
             ensure!(permit.active(), "Interrupted");
             let reason = verdict["reason"]
                 .as_str()
@@ -226,6 +240,7 @@ pub async fn run(
                 }
             }
         }
+        canvas = current.canvas;
         final_batch = reply["done"] == true && job.changes - initial_count == lines.len() as u32;
     }
     bail!("Decision limit reached")

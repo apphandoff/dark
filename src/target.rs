@@ -31,10 +31,14 @@ enum Route {
     Page(Browser),
 }
 pub struct Observation {
+    started: Instant,
     pub view: View,
     frame: Option<Sample>,
 }
 impl Observation {
+    pub fn fresh_for(&self, ready: Instant) -> bool {
+        self.started >= ready && self.frame.as_ref().is_none_or(|f| f.at >= ready)
+    }
     pub fn picture(&self) -> Result<Option<Vec<u8>>> {
         self.frame.as_ref().map(Sample::jpeg).transpose()
     }
@@ -94,13 +98,18 @@ impl Target {
         unreachable!()
     }
     pub async fn observe(&mut self, visual: bool) -> Result<Observation> {
+        let started = Instant::now();
         let view = self.read().await?;
         let frame = if visual || view.canvas {
             Some(self.frame().await?)
         } else {
             None
         };
-        Ok(Observation { view, frame })
+        Ok(Observation {
+            started,
+            view,
+            frame,
+        })
     }
     async fn frame(&mut self) -> Result<Sample> {
         config::check_scope(self.owner, self.area)?;
@@ -220,4 +229,17 @@ fn focus_without_text_cannot_commit_an_entry() {
         &registry.update(vec![node("summer")], false),
         &a
     ));
+}
+
+#[test]
+fn observations_before_a_connection_or_quota_wait_are_retired() {
+    let ready = Instant::now();
+    let mut seen = Observation {
+        started: ready - Duration::from_secs(61),
+        view: View::default(),
+        frame: None,
+    };
+    assert!(!seen.fresh_for(ready));
+    seen.started = ready;
+    assert!(seen.fresh_for(ready));
 }

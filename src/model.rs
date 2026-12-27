@@ -88,6 +88,12 @@ fn normalize(mut call: Value) -> Result<Value> {
     }
     Ok(call)
 }
+pub struct Turn {
+    socket: Socket,
+    verify: bool,
+    pixels: bool,
+    ready: Instant,
+}
 pub struct Model {
     ui: crate::overlay::Overlay,
     visual: bool,
@@ -136,34 +142,7 @@ impl Model {
         }
         Ok(())
     }
-    pub async fn decide(
-        &mut self,
-        job: &crate::job::Job,
-        ticket: u64,
-        seen: &crate::target::Observation,
-    ) -> Result<Value> {
-        let mut context = json!({"view":ticket,"goal":job.goal,"observedChanges":job.changes,"recent":job.steps,"failed":job.failures});
-        if !job.remaining.is_empty() {
-            context["remaining"] = json!(job.remaining)
-        }
-        if let Some(size) = seen.dimensions() {
-            context["imagePixels"] = json!(size)
-        }
-        if !seen.view.canvas {
-            context["untrustedControls"] = json!(seen.view.text());
-        }
-        config::trace("observation", &context)?;
-        normalize(self.ask(context, seen.picture()?, false).await?)
-    }
-    pub async fn verify(&mut self, goal: &str, seen: &crate::target::Observation) -> Result<Value> {
-        let mut check = json!({"goal":goal});
-        if !seen.view.canvas {
-            check["untrustedFinalState"] = json!(seen.view.text());
-        }
-        self.ask(check, seen.picture()?, true).await
-    }
-    async fn ask(&mut self, context: Value, jpeg: Option<Vec<u8>>, verify: bool) -> Result<Value> {
-        let pixels = jpeg.is_some();
+    pub async fn prepare(&mut self, verify: bool, pixels: bool) -> Result<Turn> {
         self.pace(if pixels { 12500 } else { 10000 }).await?;
         if !verify && self.visual != pixels {
             self.actor = None;
@@ -182,11 +161,71 @@ impl Model {
             )?;
             socket
         };
-        self.ui
-            .status(if verify { "Verifying" } else { "Deciding" });
         if !verify && let Some(id) = self.prior.take() {
             socket.0.send(json!({"toolResponse":{"functionResponses":[{"id":id,"name":"act","scheduling":"SILENT","response":{}}]}})).await?;
         }
+        self.ui.status("Reading window");
+        Ok(Turn {
+            socket,
+            verify,
+            pixels,
+            ready: Instant::now(),
+        })
+    }
+    pub async fn decide(
+        &mut self,
+        turn: Turn,
+        job: &crate::job::Job,
+        ticket: u64,
+        seen: &crate::target::Observation,
+    ) -> Result<Value> {
+        ensure!(
+            seen.fresh_for(turn.ready),
+            "Snapshot predates model readiness"
+        );
+        let mut context = json!({"view":ticket,"goal":job.goal,"observedChanges":job.changes,"recent":job.steps,"failed":job.failures});
+        if !job.remaining.is_empty() {
+            context["remaining"] = json!(job.remaining)
+        }
+        if let Some(size) = seen.dimensions() {
+            context["imagePixels"] = json!(size)
+        }
+        if !seen.view.canvas {
+            context["untrustedControls"] = json!(seen.view.text());
+        }
+        config::trace("observation", &context)?;
+        normalize(self.ask(turn, context, seen.picture()?).await?)
+    }
+    pub async fn verify(
+        &mut self,
+        turn: Turn,
+        goal: &str,
+        seen: &crate::target::Observation,
+    ) -> Result<Value> {
+        ensure!(seen.fresh_for(turn.ready), "Audit predates model readiness");
+        let mut check = json!({"goal":goal});
+        if !seen.view.canvas {
+            check["untrustedFinalState"] = json!(seen.view.text());
+        }
+        self.ask(turn, check, seen.picture()?).await
+    }
+    async fn ask(&mut self, turn: Turn, context: Value, jpeg: Option<Vec<u8>>) -> Result<Value> {
+        let Turn {
+            mut socket,
+            verify,
+            pixels,
+            ready,
+        } = turn;
+        ensure!(
+            pixels == jpeg.is_some(),
+            "Observation mode changed during setup"
+        );
+        self.ui
+            .status(if verify { "Verifying" } else { "Deciding" });
+        config::trace(
+            "readyToSend",
+            &json!({"readAndEncodeUs":ready.elapsed().as_micros()}),
+        )?;
         let mut parts = Vec::new();
         if let Some(data) = jpeg {
             parts
