@@ -133,7 +133,9 @@ impl Socket {
         );
         let (sink, rx) = ws.split();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-        let session = if crate::config::tracing() && std::env::var_os("DARK_TEXT").is_some() {
+        let session = if crate::config::tracing()
+            && setup["setup"].get("inputAudioTranscription").is_none()
+        {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         } else {
             0
@@ -161,7 +163,7 @@ impl Writer {
         Ok(())
     }
     pub async fn send_timed(&mut self, msg: Value, limit: Duration) -> Result<bool> {
-        anyhow::ensure!(self.1 == 0, "Unexpected streaming input during text trial");
+        anyhow::ensure!(self.1 == 0, "Audio is restricted to the voice stream");
         match timeout(limit, self.0.send(Message::Text(msg.to_string().into()))).await {
             Ok(Ok(())) => Ok(true),
             Ok(Err(e)) => Err(e).context("WebSocket send"),
@@ -174,7 +176,7 @@ impl Writer {
                 || msg.get("realtimeInput").is_none()
                 || msg["realtimeInput"]["video"].is_object()
                 || msg["realtimeInput"]["text"].is_string(),
-            "Unexpected streaming input during text trial"
+            "Audio is restricted to the voice stream"
         );
         timeout(
             Duration::from_secs(8),

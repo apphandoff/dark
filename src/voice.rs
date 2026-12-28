@@ -26,14 +26,14 @@ pub struct Request {
 }
 
 pub async fn listen(
-    key: config::Key,
+    keys: Vec<config::Key>,
     ui: Overlay,
     cancel: Authority,
     jobs: tokio::sync::watch::Sender<Option<Request>>,
     pipe: bool,
 ) -> Result<()> {
     let setup = json!({"setup":{"model":"models/gemini-4-live","generationConfig":{"responseModalities":["AUDIO"]},"inputAudioTranscription":{},"contextWindowCompression":{"triggerTokens":"8192","slidingWindow":{"targetTokens":"2048"}},"systemInstruction":{"parts":[{"text":"Transcribe only. Never speak. Call heard with the complete verbatim instruction, including constraints. Do not answer or carry it out."}]},"tools":[{"functionDeclarations":[{"name":"heard","parameters":{"type":"OBJECT","properties":{"words":{"type":"STRING"}},"required":["words"]}}]}]}});
-    let mut socket = model::connect(&key, setup).await?;
+    let mut socket = model::Accounts::new(keys).connect(setup, 0).await?;
     let (tx, mut frames) = mpsc::channel(20);
     let dropped = Arc::new(AtomicBool::new(false));
     let capture = async {

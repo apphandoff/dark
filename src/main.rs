@@ -26,34 +26,31 @@ use target::Target;
 
 async fn start() -> Result<()> {
     desktop::init()?;
-    let env = |k: &str| std::env::var(k).ok();
-    let text = env("DARK_TEXT");
-    let profile = env("DARK_UIA_PROFILE").is_some();
-    let trace = env("DARK_TRACE");
-    let pipe = env("DARK_MIC").is_some_and(|v| v == "pipe");
-    ensure!(
-        (text.is_none() && !profile) || trace.is_some(),
-        "Trial requires isolated target"
-    );
-    let page = env("DARK_CDP_WS");
-    let pinned = if trace.is_some() || page.is_some() {
-        let hwnd = env("DARK_TARGET_HWND")
-            .or_else(|| trace.as_ref().and_then(|_| env("DARK_TRACE_HWND")))
-            .context("Missing target")?
-            .parse()?;
-        let owner = Owner::of(hwnd).context("Target unavailable")?;
-        ensure!(
-            owner.pid
-                == env("DARK_TARGET_PID")
-                    .or_else(|| trace.as_ref().and_then(|_| env("DARK_TRACE_PID")))
-                    .context("Missing process")?
-                    .parse::<u32>()?,
-            "Wrong process"
-        );
-        Some((owner, config::bind(owner, trace.map(Into::into))?))
-    } else {
-        None
-    };
+    let mut args = std::env::args_os().skip(1);
+    let mut text = None;
+    let mut trace = None;
+    let mut pipe = false;
+    let onset = Owner::current();
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--text") if text.is_none() => {
+                text = Some(
+                    args.next()
+                        .context("Missing instruction")?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("Invalid instruction"))?,
+                )
+            }
+            Some("--trace") if trace.is_none() => {
+                trace = Some(std::path::PathBuf::from(
+                    args.next().context("Missing diagnostic directory")?,
+                ))
+            }
+            Some("--pipe") => pipe = true,
+            _ => anyhow::bail!("Expected --text <goal>, --pipe or --trace <directory>"),
+        }
+    }
+    ensure!(!pipe || text.is_none(), "Choose one input source");
     let ui = Overlay::start()?;
     ui.ready().await;
     let cancel = Authority::new();
@@ -66,17 +63,9 @@ async fn start() -> Result<()> {
         watch.stop();
         exit.notify_one()
     });
-    let open = |owner, area| Target::open(owner, area, page.clone(), ui.clone());
-    if profile {
-        let (owner, area) = pinned.context("Profile requires target")?;
-        let mut target = open(owner, area).await?;
-        for _ in 0..5 {
-            target.read().await?;
-        }
-        return Ok(());
-    }
-    let key = config::keys(&config::root()?)?.remove(0);
-    let mut actor = model::Model::new(key.clone(), ui.clone());
+    let open = |owner, area| Target::open(owner, area, None, ui.clone());
+    let keys = config::keys(&config::root()?)?;
+    let mut actor = model::Model::new(keys.clone(), ui.clone());
     if let Some(goal) = text {
         ensure!(
             !goal.trim().is_empty() && goal.len() < 500 && !goal.contains(['\r', '\n']),
@@ -84,7 +73,8 @@ async fn start() -> Result<()> {
         );
         ui.status("Reading window");
         let permit = cancel.begin().context("Stopped")?;
-        let (owner, area) = pinned.context("Trial requires target")?;
+        let owner = onset.context("No window at instruction onset")?;
+        let area = config::bind(owner, trace)?;
         let mut target = open(owner, area).await?;
         let result = job::run(goal, &mut target, &mut actor, &permit)
             .await
@@ -96,7 +86,7 @@ async fn start() -> Result<()> {
     let mic = ui.clone();
     let interrupted = cancel.clone();
     tokio::spawn(async move {
-        let result = voice::listen(key, mic, interrupted.clone(), tx, pipe).await;
+        let result = voice::listen(keys, mic, interrupted.clone(), tx, pipe).await;
         if let Err(e) = result {
             interrupted.stop();
             config::log("speech", e)
@@ -121,13 +111,8 @@ async fn start() -> Result<()> {
         }
         ui.status("Working");
         let result = async {
-            let (owner, area) = match pinned {
-                Some(v) => v,
-                None => {
-                    let window = owner.context("No window at speech onset")?;
-                    (window, config::bind(window, None)?)
-                }
-            };
+            let owner = owner.context("No window at speech onset")?;
+            let area = config::bind(owner, trace.take())?;
             let mut target = open(owner, area).await?;
             job::run(words, &mut target, &mut actor, &permit).await
         }

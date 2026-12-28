@@ -188,8 +188,6 @@ pub async fn run(
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let expanded = crate::surface::expand(lines)?;
-        let lines = expanded.as_slice();
         if lines.is_empty() && (reply["done"] == true || reply["audit"] == true) {
             let (turn, seen) = if let Some(turn) = audit {
                 (turn, seen)

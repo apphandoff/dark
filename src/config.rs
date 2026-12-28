@@ -256,19 +256,3 @@ pub fn log(subsystem: &str, detail: impl std::fmt::Display) {
         *sink = None;
     }
 }
-
-pub async fn probe_barrier() -> Result<()> {
-    if let Some((dir, _, _)) = TRACE.get()
-        && std::env::var_os("DARK_IDLE_PROBE").is_some()
-    {
-        fs::write(dir.join("probe"), [])?;
-        tokio::time::timeout(std::time::Duration::from_secs(12), async {
-            while !dir.join("resume").is_file() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .context("Idle observer unavailable")?;
-    }
-    Ok(())
-}

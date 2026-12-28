@@ -80,57 +80,6 @@ impl View {
     }
 }
 
-pub fn expand(lines: &[serde_json::Value]) -> Result<Vec<serde_json::Value>> {
-    let mut out = Vec::new();
-    for step in lines {
-        if step["op"] == "edit" {
-            ensure!(
-                step["x"].is_i64() && step["y"].is_i64() && step["text"].is_string(),
-                "Edit requires point and text"
-            );
-            out.push(serde_json::json!({"op":"double","x":step["x"],"y":step["y"]}));
-            out.push(serde_json::json!({"op":"type","text":step["text"]}));
-            if let Some(key) = step["key"].as_str().filter(|k| !k.is_empty()) {
-                out.push(serde_json::json!({"op":"press","key":key}));
-            }
-        } else if step["op"] == "series"
-            || step["op"] == "type" && (step.get("key").is_some() || step.get("values").is_some())
-        {
-            let key = step["key"].as_str().filter(|s| !s.trim().is_empty());
-            ensure!(key.is_some() || step.get("key").is_none(), "Invalid key");
-            let entries = match (step.get("text"), step.get("values")) {
-                (Some(v), None) if step["op"] == "type" => std::slice::from_ref(v),
-                (None, Some(list)) => list.as_array().context("Expected values")?.as_slice(),
-                _ => bail!("Ambiguous entry"),
-            };
-            ensure!((1..=24).contains(&entries.len()), "Invalid entry count");
-            ensure!(
-                entries.len() == 1 || key.is_some() && step["id"].is_u64(),
-                "List requires a field and commit key"
-            );
-            for value in entries {
-                ensure!(value.is_string(), "Literal values required");
-                let mut entry = step.clone();
-                let fields = entry.as_object_mut().unwrap();
-                fields.remove("key");
-                fields.remove("values");
-                entry["op"] = "type".into();
-                entry["text"] = value.clone();
-                out.push(entry);
-                let Some(key) = key else { continue };
-                let mut commit = serde_json::json!({"op":"press","key":key});
-                if let Some(id) = step.get("id") {
-                    commit["id"] = id.clone()
-                }
-                out.push(commit);
-            }
-        } else {
-            out.push(step.clone())
-        }
-        ensure!(out.len() <= 48, "Oversized batch");
-    }
-    Ok(out)
-}
 impl Action {
     pub fn parse(s: &str, w: i32, h: i32) -> Result<Self> {
         let mut a: Self = serde_json::from_str(s)?;
@@ -154,7 +103,7 @@ impl Action {
                     .is_some_and(|s| s.len() <= 4096 && !s.contains(['\r', '\n'])),
                 "Use press for control keys"
             ),
-            "press" => ensure!(a.x.is_none(), "keys use active field"),
+            "press" => ensure!(a.x.is_none(), "keys use active control"),
             "drag" | "click" | "double" | "scroll" => ensure!(
                 a.id.is_some() != a.x.is_some() && (a.op == "drag") == a.to.is_some(),
                 "use one target"
@@ -199,29 +148,13 @@ fn malformed_key_escapes_do_not_reach_text_fields() {
 }
 
 #[test]
-fn repeated_entry_is_one_decision_with_independent_delta_checks() {
-    let batch = serde_json::json!([{"op":"series","id":7,"values":["w","x","y","z","aa","bb","cc","dd"],"key":"Enter"}]);
-    let out = expand(batch.as_array().unwrap()).unwrap();
-    assert_eq!(out.len(), 16);
-    assert_eq!(out[0], serde_json::json!({"op":"type","id":7,"text":"w"}));
-    assert_eq!(
-        out[15],
-        serde_json::json!({"op":"press","id":7,"key":"Enter"})
-    );
-    assert!(expand(&[serde_json::json!({"op":"series","id":7,"values":["w","x"]})]).is_err());
-}
-
-#[test]
-fn entry_and_commit_preserve_the_chosen_field() {
-    let together = serde_json::json!([{"id":1,"key":"Return","op":"type","text":"recycling"}]);
-    let split = serde_json::json!([{"id":1,"op":"type","text":"recycling"},{"id":1,"key":"Return","op":"press"}]);
-    let steps = expand(together.as_array().unwrap()).unwrap();
-    assert_eq!(steps, expand(split.as_array().unwrap()).unwrap());
-    for step in steps {
-        assert_eq!(
-            Action::parse(&step.to_string(), 960, 840).unwrap().id,
-            Some(1)
-        );
+fn one_action_cannot_issue_two_inputs() {
+    for raw in [
+        r#"{"op":"type","text":"a","key":"Enter"}"#,
+        r#"{"op":"type","text":["a","b"]}"#,
+        r#"{"op":"edit","text":"a"}"#,
+    ] {
+        assert!(Action::parse(raw, 500, 500).is_err())
     }
 }
 
