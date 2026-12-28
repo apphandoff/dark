@@ -500,16 +500,11 @@ impl Model {
             if answer.is_some() && reported {
                 break;
             }
-            if let Some(request) = audio_handoff(&msg) {
+            if audio_handoff(&msg).is_some() {
                 config::trace(
-                    "audioHandoff",
+                    "audioDiscarded",
                     &json!({"kind":kind,"us":sent.elapsed().as_micros()}),
                 )?;
-                if !reported {
-                    self.accounts.spend().push_back((Instant::now(), 12500));
-                }
-                ensure!(!verify, "Verifier gave no verdict");
-                return Ok(request);
             }
             if msg["serverContent"]["turnComplete"] == true && answer.is_none() {
                 bail!("No tool decision")
@@ -538,12 +533,10 @@ impl Model {
 }
 
 #[test]
-fn spoken_output_cannot_decide_or_end_the_job() {
+fn spoken_output_is_not_a_control_decision() {
     let event =
         json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm"}}]}}});
-    let request = audio_handoff(&event).unwrap();
-    assert_eq!(request, json!({"audit":true}));
-    assert!(request["done"].is_null() && request["steps"].is_null());
+    assert!(audio_handoff(&event).is_some());
     assert!(audio_handoff(&json!({"serverContent":{"turnComplete":true}})).is_none());
 }
 

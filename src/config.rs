@@ -187,7 +187,7 @@ pub fn trace_at(event: &str, data: &serde_json::Value, instant: std::time::Insta
     out.1 += line.len();
     if matches!(
         event,
-        "step" | "decision" | "verdict" | "speechUsage" | "heard" | "interrupt"
+        "step" | "decision" | "verdict" | "speechUsage" | "heard" | "interrupt" | "audioDiscarded"
     ) {
         out.0.flush()?;
     }
