@@ -1,3 +1,5 @@
+#[path = "escape.rs"]
+mod escape;
 use crate::{
     access::Access,
     browser::Browser,
@@ -72,6 +74,7 @@ impl Observation {
 pub struct Target {
     owner: Owner,
     route: Route,
+    app: Option<escape::App>,
     registry: Registry,
     pub area: Area,
     feed: Feed,
@@ -85,6 +88,7 @@ impl Target {
         };
         Ok(Self {
             owner,
+            app: escape::App::identify(owner),
             route,
             area,
             feed: Feed::start(owner, area),
@@ -124,7 +128,11 @@ impl Target {
     pub async fn observe(&mut self, visual: bool) -> Result<Observation> {
         let started = Instant::now();
         let view = self.read().await?;
-        let frame = Some(self.frame().await?);
+        let frame = if visual || view.canvas {
+            Some(self.frame().await?)
+        } else {
+            self.feed.latest().filter(|f| f.at >= started)
+        };
         Ok(Observation {
             visual: visual || view.canvas,
             started,
@@ -149,7 +157,13 @@ impl Target {
         }
         Ok(true)
     }
-    async fn send(&mut self, a: &Action, node: Option<&Node>, cancel: &AtomicBool) -> Result<()> {
+    async fn send(
+        &mut self,
+        a: &Action,
+        node: Option<&Node>,
+        cancel: &AtomicBool,
+        mode: u8,
+    ) -> Result<u8> {
         config::check_scope(self.owner, self.area)?;
         ensure!(!cancel.load(Ordering::Acquire), "interrupted");
         let p = node
@@ -163,9 +177,13 @@ impl Target {
         if a.op == "type" {
             self.ui.typing()
         }
-        let result = match &mut self.route {
-            Route::Native(h) => h.dispatch(a, node, cancel),
-            Route::Page(h) => h.dispatch(a, node, cancel).await,
+        let result = if mode == 2 {
+            escape::dispatch(self.owner, self.area, a, node, cancel).map(|_| 2)
+        } else {
+            match &mut self.route {
+                Route::Native(h) => h.dispatch(a, node, cancel, mode == 1),
+                Route::Page(h) => h.dispatch(a, node, cancel).await.map(|_| 0),
+            }
         };
         if result.is_err() {
             self.ui.pointer(self.owner.hwnd, None, false, false)
@@ -196,48 +214,119 @@ impl Target {
             before
         };
         let node = before.target(a)?;
-        let old = self.feed.latest();
-        let visual = a.op != "type" && (before.canvas || a.x.is_some());
-        let start = Instant::now();
-        self.ui.acting(true);
-        let result = self.send(a, node, cancel).await;
-        self.ui.acting(false);
-        result?;
-        let sent = Instant::now();
-        let navigation = node.is_some_and(|n| n.role.eq_ignore_ascii_case("link"));
-        let deadline = sent + Duration::from_secs(if navigation { 5 } else { 2 });
-        let mut attempts = 0;
+        let mut mode = if self.app.as_ref().is_some_and(|app| app.learned(&a.op)) {
+            2
+        } else {
+            0
+        };
         loop {
-            ensure!(!cancel.load(Ordering::Acquire), "interrupted");
-            let next = timeout_at(deadline, self.read())
+            let old = self.feed.latest();
+            let visual = a.op != "type"
+                && (before.canvas || a.x.is_some() || a.op == "press" || a.op == "scroll");
+            let start = Instant::now();
+            self.ui.acting(true);
+            let result = self.send(a, node, cancel, mode).await;
+            self.ui.acting(false);
+            let tier = match result {
+                Ok(tier) => tier,
+                Err(e) => {
+                    if mode == 2
+                        && let Some(app) = &self.app
+                    {
+                        app.observe(&a.op, true, false);
+                    }
+                    config::trace(
+                        "dispatchError",
+                        &serde_json::json!({"op":a.op,"mode":mode,"error":format!("{e:#}")}),
+                    )?;
+                    return Err(e);
+                }
+            };
+            let sent = Instant::now();
+            let navigation = node.is_some_and(|n| n.role.eq_ignore_ascii_case("link"));
+            let deadline = sent + Duration::from_secs(if navigation { 5 } else { 2 });
+            let mut attempts = 0;
+            loop {
+                ensure!(!cancel.load(Ordering::Acquire), "interrupted");
+                let next = timeout_at(
+                    deadline.max(Instant::now() + Duration::from_millis(350)),
+                    self.read(),
+                )
                 .await
                 .context("Readback deadline")??;
-            let semantic = semantic_delta(before, &next, a);
-            let mut pixels = false;
-            if !semantic
-                && visual
-                && let Some(prev) = &old
-            {
-                let end = deadline.min(Instant::now() + Duration::from_millis(100));
-                pixels = self.feed.changed(prev, start, end).await.is_ok();
-            }
-            attempts += 1;
-            if semantic || pixels || Instant::now() >= deadline {
-                config::trace(
-                    "step",
-                    &serde_json::json!({"op":a.op,"id":a.id,"dispatchUs":(sent-start).as_micros(),"deltaUs":sent.elapsed().as_micros(),"semantic":semantic,"pixels":pixels,"reads":attempts}),
-                )?;
-                ensure!(semantic || pixels, "no state delta");
-                return Ok(next);
-            }
-            if !visual || old.is_none() {
-                self.feed
-                    .fresh(Instant::now(), deadline)
-                    .await
-                    .context("no state delta")?;
-            }
-            if Instant::now() >= deadline {
-                bail!("no state delta")
+                let semantic = semantic_delta(before, &next, a);
+                let mut pixels = false;
+                if !semantic
+                    && visual
+                    && let Some(prev) = &old
+                {
+                    let end = deadline.min(Instant::now() + Duration::from_millis(100));
+                    pixels = self.feed.changed(prev, start, end).await.is_ok();
+                }
+                attempts += 1;
+                if semantic || pixels || Instant::now() >= deadline {
+                    let changed = semantic || pixels;
+                    let unchanged = !changed
+                        && before.nodes == next.nodes
+                        && old
+                            .as_ref()
+                            .zip(self.feed.latest())
+                            .is_some_and(|(prev, last)| last.at >= sent && !prev.changed(&last));
+                    if let Some(app) = &self.app {
+                        app.observe(
+                            &a.op,
+                            tier == 2,
+                            if tier == 2 { changed } else { !unchanged },
+                        );
+                    }
+                    config::trace(
+                        "step",
+                        &serde_json::json!({"op":a.op,"tier":tier,"unchanged":unchanged,"id":a.id,"dispatchUs":(sent-start).as_micros(),"deltaUs":sent.elapsed().as_micros(),"semantic":semantic,"pixels":pixels,"reads":attempts}),
+                    )?;
+                    if changed {
+                        return Ok(next);
+                    }
+                    let safe = unchanged
+                        && match a.op.as_str() {
+                            "type" => editor(before).is_some_and(|(id, n)| {
+                                a.id.is_none_or(|target| target == id) && n.value.is_empty()
+                            }),
+                            "click" => node.is_some_and(|n| {
+                                matches!(n.value.as_str(), "checked" | "unchecked")
+                                    || matches!(
+                                        n.role.as_str(),
+                                        "edit" | "textbox" | "searchbox" | "tab item"
+                                    )
+                            }),
+                            "scroll" => true,
+                            "press" => a.key.as_deref().is_some_and(|key| {
+                                key.chars().count() == 1 && editor(before).is_none()
+                            }),
+                            "drag" | "double" => before.canvas,
+                            _ => false,
+                        };
+                    if safe
+                        && mode == 0
+                        && matches!(self.route, Route::Native(_))
+                        && !self.app.as_ref().is_some_and(|app| app.learned(&a.op))
+                    {
+                        mode = 1;
+                        break;
+                    }
+                    if safe && tier == 1 && self.app.as_ref().is_some_and(|app| app.learned(&a.op))
+                    {
+                        mode = 2;
+                        break;
+                    }
+                    bail!("no state delta");
+                }
+                if !visual || old.is_none() {
+                    if let Err(e) = self.feed.fresh(Instant::now(), deadline).await
+                        && Instant::now() < deadline
+                    {
+                        return Err(e);
+                    }
+                }
             }
         }
     }

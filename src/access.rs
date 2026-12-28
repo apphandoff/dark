@@ -224,6 +224,8 @@ impl Access {
         let mut nodes = Vec::new();
         let a = self.area;
         let mut visual = false;
+        let mut document = false;
+        let mut content = false;
         unsafe {
             let root = self.uia.ElementFromHandle(HWND(self.owner.hwnd as _))?;
             let list =
@@ -257,6 +259,22 @@ impl Access {
                 .contains(&ty)
                 {
                     continue;
+                }
+                if ty == UIA_DocumentControlTypeId
+                    && i64::from(w) * i64::from(h) * 2 >= i64::from(a.w) * i64::from(a.h)
+                {
+                    document = true;
+                }
+                if document
+                    && [
+                        UIA_HyperlinkControlTypeId,
+                        UIA_TextControlTypeId,
+                        UIA_ListItemControlTypeId,
+                        UIA_EditControlTypeId,
+                    ]
+                    .contains(&ty)
+                {
+                    content = true;
                 }
                 let value = state(&el, ty);
                 let role = el.CachedLocalizedControlType()?.to_string();
@@ -307,7 +325,12 @@ impl Access {
             }
         }
         self.validate()?;
-        visual |= elements.is_empty();
+        visual |= elements.is_empty()
+            || document
+                && !content
+                && nodes
+                    .iter()
+                    .all(|n| n.value.is_empty() || n.role != "document");
         self.elements = elements;
         Ok((nodes, visual))
     }
@@ -345,14 +368,35 @@ impl Access {
         bail!("Window nesting limit")
     }
 
+    fn focused_child(&self) -> Option<Owner> {
+        unsafe {
+            let hwnd = self.owner.hwnd as _;
+            let thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as _,
+                ..Default::default()
+            };
+            if thread != 0
+                && GetGUIThreadInfo(thread, &mut info) != 0
+                && IsChild(hwnd, info.hwndFocus) != 0
+            {
+                Owner::of(info.hwndFocus as isize)
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn dispatch(
         &mut self,
         a: &Action,
         node: Option<&Node>,
         cancelled: &AtomicBool,
-    ) -> Result<()> {
+        messages: bool,
+    ) -> Result<u8> {
         let events = std::cell::Cell::new(0);
-        self.send(a, node, cancelled, &events)
+        self.send(a, node, cancelled, &events, messages)
+            .map(|_| u8::from(events.get() > 0))
             .with_context(|| format!("events_applied={}", events.get()))
     }
 
@@ -362,6 +406,7 @@ impl Access {
         node: Option<&Node>,
         cancelled: &AtomicBool,
         events: &std::cell::Cell<usize>,
+        messages: bool,
     ) -> Result<()> {
         live(cancelled)?;
         self.validate()?;
@@ -395,7 +440,7 @@ impl Access {
                         "Key target lost focus"
                     );
                 }
-                if a.op == "click" {
+                if !messages && a.op == "click" {
                     self.last = None;
                     if let Ok(p) =
                         el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
@@ -415,7 +460,8 @@ impl Access {
                         live(cancelled)?;
                         return Ok(p.Invoke()?);
                     }
-                } else if a.op == "type"
+                } else if !messages
+                    && a.op == "type"
                     && let Ok(p) =
                         el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 {
@@ -423,7 +469,9 @@ impl Access {
                     let value = BSTR::from(a.text.as_deref().context("Missing text")?);
                     live(cancelled)?;
                     p.SetValue(&value)?;
-                    self.last = native;
+                    self.last = native.or_else(|| {
+                        point.and_then(|p| self.screen(p).ok().and_then(|pt| self.child(pt).ok()))
+                    });
                     return Ok(());
                 }
             }
@@ -434,7 +482,7 @@ impl Access {
         } else if let Some(pt) = screen {
             self.child(pt)?
         } else {
-            self.last.unwrap_or(self.owner)
+            self.focused_child().or(self.last).unwrap_or(self.owner)
         };
         let h = target.hwnd as _;
         let post = |msg, wp, lp| -> Result<()> {
@@ -553,7 +601,7 @@ fn packed(pt: POINT) -> isize {
     (pt.x as u16 as isize) | ((pt.y as u16 as isize) << 16)
 }
 
-fn virtual_key(s: &str) -> Result<u16> {
+pub(crate) fn virtual_key(s: &str) -> Result<u16> {
     let s = s.trim().replace(' ', "").to_ascii_uppercase();
     let v = match s.as_str() {
         "CTRL" | "CONTROL" | "CONTROL_L" | "CONTROL_R" | "CTRL_L" | "CTRL_R" => VK_CONTROL,
