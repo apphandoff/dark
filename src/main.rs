@@ -61,6 +61,7 @@ async fn start() -> Result<()> {
     tokio::spawn(async move {
         tokio::select! {_=status.stopped()=>{},_=desktop::escape()=>{}}
         watch.stop();
+        let _ = config::trace("interrupt", &serde_json::json!({"source":"stop or escape"}));
         exit.notify_one()
     });
     let open = |owner, area| Target::open(owner, area, None, ui.clone());
@@ -113,13 +114,22 @@ async fn start() -> Result<()> {
         let result = async {
             let owner = owner.context("No window at speech onset")?;
             let area = config::bind(owner, trace.take())?;
+            config::trace(
+                "transcription",
+                &serde_json::json!({"words":words,"hwnd":owner.hwnd}),
+            )?;
             let mut target = open(owner, area).await?;
             job::run(words, &mut target, &mut actor, &permit).await
         }
         .await;
         match result {
-            _ if !permit.active() => {}
-            Ok(report) => ui.line(&report),
+            _ if !permit.active() => {
+                config::trace("cancelled", &serde_json::json!({"active":false}))?;
+            }
+            Ok(report) => {
+                ui.line(&report);
+                config::trace("reported", &serde_json::json!({"report":report}))?;
+            }
             Err(e) if pipe => return Err(e),
             Err(e) => {
                 config::log("operator", format!("{e:#}"));

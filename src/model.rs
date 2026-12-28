@@ -201,7 +201,7 @@ fn final_readback(view: &crate::surface::View) -> Value {
 }
 pub struct Turn {
     socket: Live,
-    fresh: bool,
+    pub fresh: bool,
     verify: bool,
     ready: Instant,
 }
@@ -313,13 +313,13 @@ impl Model {
     ) -> Result<Value> {
         ensure!(seen.fresh_for(turn.ready), "Audit predates model readiness");
         let mut check = json!({"goal":goal});
-        if !seen.view.canvas {
+        if seen.dimensions().is_none() {
             check["untrustedFinalState"] = final_readback(&seen.view);
         }
         self.ask(
             turn,
             check,
-            if seen.view.canvas {
+            if seen.dimensions().is_some() {
                 seen.frame.clone()
             } else {
                 None

@@ -125,10 +125,10 @@ impl Target {
     pub fn video(&self) -> tokio::sync::watch::Receiver<Option<Sample>> {
         self.feed.subscribe()
     }
-    pub async fn observe(&mut self, visual: bool) -> Result<Observation> {
+    pub async fn observe(&mut self, visual: bool, prime: bool) -> Result<Observation> {
         let started = Instant::now();
         let view = self.read().await?;
-        let frame = if visual || view.canvas {
+        let frame = if prime || visual || view.canvas {
             Some(self.frame().await?)
         } else {
             self.feed.latest().filter(|f| f.at >= started)
@@ -193,9 +193,15 @@ impl Target {
         }
         result
     }
-    pub async fn step(&mut self, before: &View, a: &Action, cancel: &AtomicBool) -> Result<View> {
+    pub async fn step(
+        &mut self,
+        before: &View,
+        a: &Action,
+        cancel: &AtomicBool,
+        image: bool,
+    ) -> Result<View> {
         let refreshed;
-        let before = if a.op == "type" && a.id.is_none() && editor(before).is_none() {
+        let before = if !image && a.op == "type" && a.id.is_none() && editor(before).is_none() {
             let until = Instant::now() + Duration::from_secs(2);
             refreshed = timeout_at(until, async {
                 loop {
@@ -221,8 +227,9 @@ impl Target {
         };
         loop {
             let old = self.feed.latest();
-            let visual = a.op != "type"
-                && (before.canvas || a.x.is_some() || a.op == "press" || a.op == "scroll");
+            let visual = image
+                || a.op != "type"
+                    && (before.canvas || a.x.is_some() || a.op == "press" || a.op == "scroll");
             let start = Instant::now();
             self.ui.acting(true);
             let result = self.send(a, node, cancel, mode).await;
@@ -302,7 +309,7 @@ impl Target {
                             "press" => a.key.as_deref().is_some_and(|key| {
                                 key.chars().count() == 1 && editor(before).is_none()
                             }),
-                            "drag" | "double" => before.canvas,
+                            "drag" | "double" => image,
                             _ => false,
                         };
                     if safe

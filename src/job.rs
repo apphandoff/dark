@@ -157,7 +157,7 @@ pub async fn run(
         let submitted = std::mem::take(&mut final_batch);
         let pixels = visual || canvas;
         let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(submitted,pixels,target.video())=>t?};
-        let seen = target.observe(visual).await?;
+        let seen = target.observe(visual, turn.fresh && !submitted).await?;
         canvas = seen.view.canvas;
         let image = seen.dimensions().is_some();
         if pixels != image {
@@ -193,7 +193,7 @@ pub async fn run(
                 (turn, seen)
             } else {
                 let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(true,image,target.video())=>t?};
-                (turn, target.observe(visual).await?)
+                (turn, target.observe(visual, false).await?)
             };
             let verdict = tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.verify(turn,&job.goal,&seen)=>r?};
             ensure!(permit.active(), "Interrupted");
@@ -238,7 +238,7 @@ pub async fn run(
         }
         let mut current = seen.view;
         let allowed: HashSet<_> = current.nodes.keys().copied().collect();
-        visual = false;
+        visual = image;
         let initial_count = job.changes;
         job.remaining.clear();
         for (index, line) in lines.iter().enumerate() {
@@ -264,11 +264,11 @@ pub async fn run(
                 );
             }
             ensure!(
-                !job.blocked.contains(&signature) || current.canvas && patch.is_some(),
+                !job.blocked.contains(&signature) || image && patch.is_some(),
                 "Stopped repeated failed action"
             );
             ensure!(
-                issued.insert(signature.clone()) || current.canvas,
+                issued.insert(signature.clone()) || image,
                 "Repeated input cycle"
             );
             let result = if a.id.is_some_and(|id| !allowed.contains(&id)) {
@@ -276,7 +276,7 @@ pub async fn run(
             } else if a.x.is_some() && !image {
                 Err(anyhow::anyhow!("Use a visible handle or request look"))
             } else {
-                target.step(&current, &a, &permit.cancelled).await
+                target.step(&current, &a, &permit.cancelled, image).await
             };
             if result.is_err()
                 && let Some(patch) = patch
