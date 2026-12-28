@@ -69,6 +69,13 @@ fn summary(line: &str) -> String {
         .unwrap_or("");
     format!("{op} {value}").trim().chars().take(140).collect()
 }
+fn confirmed_step(line: &str, a: &Action, before: &View) -> String {
+    let mut detail = summary(line);
+    if let Some(node) = a.id.and_then(|id| before.nodes.get(&id)) {
+        detail.push_str(&format!(" on {} {}", node.role, node.name));
+    }
+    detail.chars().take(180).collect()
+}
 impl Job {
     fn new(goal: String) -> Self {
         Self {
@@ -157,7 +164,7 @@ pub async fn run(
         let submitted = std::mem::take(&mut final_batch);
         let pixels = visual || canvas;
         let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(submitted,pixels,target.video())=>t?};
-        let seen = target.observe(visual, turn.fresh && !submitted).await?;
+        let seen = target.observe(visual).await?;
         canvas = seen.view.canvas;
         let image = seen.dimensions().is_some();
         if pixels != image {
@@ -193,7 +200,7 @@ pub async fn run(
                 (turn, seen)
             } else {
                 let turn = tokio::select! {_=permit.retired()=>bail!("Interrupted"),t=model.prepare(true,image,target.video())=>t?};
-                (turn, target.observe(visual, false).await?)
+                (turn, target.observe(visual).await?)
             };
             let verdict = tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.verify(turn,&job.goal,&seen)=>r?};
             ensure!(permit.active(), "Interrupted");
@@ -283,8 +290,14 @@ pub async fn run(
             {
                 job.failed_points.push((signature.1.clone(), patch));
             }
+            let receipt = confirmed_step(line, &a, &current);
             match job.record(signature, line, result)? {
-                Some(next) => current = next,
+                Some(next) => {
+                    if let Some(last) = job.steps.back_mut() {
+                        *last = receipt;
+                    }
+                    current = next;
+                }
                 None => {
                     job.interrupted_plan(&lines[index + 1..]);
                     visual = true;
@@ -309,6 +322,26 @@ mod tests {
         ]);
         assert_eq!(job.remaining, ["click", "type heading"]);
         assert!(job.steps.is_empty());
+    }
+    #[test]
+    fn rollover_distinguishes_controls_without_reusing_ids() {
+        let mut r = crate::surface::Registry::default();
+        let view = r.update(
+            vec![crate::surface::Node {
+                key: "a".into(),
+                role: "link".into(),
+                name: "Documentation".into(),
+                flags: String::new(),
+                value: String::new(),
+                point: Some([10, 10]),
+            }],
+            false,
+        );
+        let line = r#"{"op":"click","id":1}"#;
+        assert_eq!(
+            confirmed_step(line, &Action::parse(line, 50, 50).unwrap(), &view),
+            "click on link Documentation"
+        );
     }
     #[test]
     fn verifier_cannot_introduce_new_instructions_or_content() {

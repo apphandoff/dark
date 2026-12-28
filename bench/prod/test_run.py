@@ -4,9 +4,18 @@ from unittest.mock import patch
 from pathlib import Path
 from PIL import Image
 import run
+import audit
 
 
 class Observer(unittest.TestCase):
+    def test_only_scalar_primitives(self):
+        audit.validate({"view":1,"steps":[{"op":"type","arg":"abc"},{"op":"press","arg":"Enter"}]})
+        for action in ({"op":"type","arg":["a","b"]},{"op":"edit"},{"op":"drag","path":[1,2]},{"op":"click","arg":"x"}):
+            with self.assertRaises(ValueError):
+                audit.validate({"view":1,"steps":[action]})
+        with self.assertRaises(ValueError):
+            audit.validate({"view":1,"layout":[]})
+
     def test_strip(self):
         with tempfile.TemporaryDirectory() as d:
             folder=Path(d)

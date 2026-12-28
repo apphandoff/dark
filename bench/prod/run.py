@@ -4,6 +4,7 @@ import ctypes.wintypes as wt
 import json
 import math
 import os
+import shutil
 import subprocess as sp
 import threading
 import time
@@ -92,11 +93,17 @@ def start_app(args, folder, width, height):
                         "--mute-audio", "--window-size=%d,%d" % (width, height),
                         "--window-position=0,0", "--new-window", args.url])
         return app, lambda: candidates({app.pid}, "")
-    existing = candidates(app_pids("notepad.exe"))
+    system=Path(os.environ["WINDIR"])/"System32"
+    executable=ROOT/"target/prod/ClassicNotepad.exe"
+    shutil.copyfile(system/"notepad.exe",executable)
+    for resource in system.glob("??-??/notepad.exe.mui"):
+        local=executable.parent/resource.parent.name
+        local.mkdir(exist_ok=True)
+        shutil.copyfile(resource,local/(executable.name+".mui"))
     doc = folder / ("draft-" + uuid.uuid4().hex[:8] + ".txt")
     doc.touch()
-    app = sp.Popen([Path(os.environ["WINDIR"]) / "System32/notepad.exe", doc])
-    return app, lambda: candidates(app_pids("notepad.exe"), doc.stem, existing)
+    app = sp.Popen([executable, doc])
+    return app, lambda: candidates({app.pid}, doc.stem)
 
 
 def place(h, width, height):
@@ -104,7 +111,16 @@ def place(h, width, height):
     USER.ShowWindow(target, 9)
     if not USER.SetWindowPos(target, 0, 0, 0, width, height, 0x0040):
         raise RuntimeError("Could not position target")
-    USER.SetForegroundWindow(target)
+    if USER.GetForegroundWindow()!=h:
+        local=c.windll.kernel32.GetCurrentThreadId()
+        active=USER.GetWindowThreadProcessId(wt.HWND(USER.GetForegroundWindow()),None)
+        linked=active and local!=active and USER.AttachThreadInput(local,active,True)
+        try:
+            USER.BringWindowToTop(target)
+            USER.SetForegroundWindow(target)
+        finally:
+            if linked:
+                USER.AttachThreadInput(local,active,False)
     wait_for(lambda: USER.GetForegroundWindow() == h, 4, "Target not foreground")
     x, y, right, bottom = bounds(h)
     if x < 0 or y < 0 or right > width or bottom > height:

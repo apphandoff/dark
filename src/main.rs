@@ -51,6 +51,7 @@ async fn start() -> Result<()> {
         }
     }
     ensure!(!pipe || text.is_none(), "Choose one input source");
+    config::diagnostics(trace)?;
     let ui = Overlay::start()?;
     ui.ready().await;
     let cancel = Authority::new();
@@ -75,19 +76,39 @@ async fn start() -> Result<()> {
         ui.status("Reading window");
         let permit = cancel.begin().context("Stopped")?;
         let owner = onset.context("No window at instruction onset")?;
-        let area = config::bind(owner, trace)?;
+        let area = config::bind(owner)?;
         let mut target = open(owner, area).await?;
-        let result = job::run(goal, &mut target, &mut actor, &permit)
-            .await
-            .map(|s| ui.line(&s));
-
-        return result;
+        let result = job::run(goal, &mut target, &mut actor, &permit).await;
+        match &result {
+            Ok(report) => {
+                ui.line(report);
+                config::trace("reported", &serde_json::json!({"report":report}))?;
+                ui.presented().await?;
+            }
+            Err(error) => {
+                config::trace(
+                    "operatorError",
+                    &serde_json::json!({"error":format!("{error:#}")}),
+                )?;
+            }
+        }
+        return result.map(|_| ());
     }
     let (tx, mut instructions) = tokio::sync::watch::channel(None);
     let mic = ui.clone();
     let interrupted = cancel.clone();
     tokio::spawn(async move {
-        let result = voice::listen(keys, mic, interrupted.clone(), tx, pipe).await;
+        let result = voice::listen(
+            keys,
+            |level| match level {
+                Some(value) => mic.level(value),
+                None => mic.status("Listening"),
+            },
+            interrupted.clone(),
+            tx,
+            pipe,
+        )
+        .await;
         if let Err(e) = result {
             interrupted.stop();
             config::log("speech", e)
@@ -104,6 +125,10 @@ async fn start() -> Result<()> {
             permit,
         }) = instructions.borrow_and_update().clone()
         else {
+            ui.status("Listening");
+            if pipe {
+                return Ok(());
+            }
             continue;
         };
         if !permit.active() {
@@ -113,7 +138,7 @@ async fn start() -> Result<()> {
         ui.status("Working");
         let result = async {
             let owner = owner.context("No window at speech onset")?;
-            let area = config::bind(owner, trace.take())?;
+            let area = config::bind(owner)?;
             config::trace(
                 "transcription",
                 &serde_json::json!({"words":words,"hwnd":owner.hwnd}),
@@ -128,6 +153,9 @@ async fn start() -> Result<()> {
             }
             Ok(report) => {
                 ui.line(&report);
+                if pipe {
+                    ui.presented().await?;
+                }
                 config::trace("reported", &serde_json::json!({"report":report}))?;
             }
             Err(e) if pipe => return Err(e),

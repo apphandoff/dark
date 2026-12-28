@@ -82,7 +82,11 @@ impl Stream {
             let size = item.Size()?;
             ensure!(
                 size.Width == area.w && size.Height == area.h,
-                "Capture size mismatch"
+                "Capture {}x{} differs from visible frame {}x{}",
+                size.Width,
+                size.Height,
+                area.w,
+                area.h
             );
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(

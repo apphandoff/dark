@@ -125,13 +125,13 @@ impl Target {
     pub fn video(&self) -> tokio::sync::watch::Receiver<Option<Sample>> {
         self.feed.subscribe()
     }
-    pub async fn observe(&mut self, visual: bool, prime: bool) -> Result<Observation> {
+    pub async fn observe(&mut self, visual: bool) -> Result<Observation> {
         let started = Instant::now();
         let view = self.read().await?;
-        let frame = if prime || visual || view.canvas {
+        let frame = if visual || view.canvas {
             Some(self.frame().await?)
         } else {
-            self.feed.latest().filter(|f| f.at >= started)
+            None
         };
         Ok(Observation {
             visual: visual || view.canvas,

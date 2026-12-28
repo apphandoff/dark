@@ -71,24 +71,31 @@ pub fn keys(dir: &Path) -> Result<Vec<Key>> {
 static SECRETS: std::sync::OnceLock<Vec<Key>> = std::sync::OnceLock::new();
 
 use crate::desktop::{Area, Owner};
-static TRACE: std::sync::OnceLock<(PathBuf, Owner, Area)> = std::sync::OnceLock::new();
+static TRACE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static TRACE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static EVENTS: std::sync::OnceLock<std::sync::Mutex<(BufWriter<fs::File>, usize)>> =
     std::sync::OnceLock::new();
 
-pub fn bind(owner: Owner, dir: Option<PathBuf>) -> Result<Area> {
-    let area = owner.bounds()?;
-    ensure!(
-        area.w >= 100 && area.h >= 100 && owner.pid != std::process::id(),
-        "Invalid target"
-    );
+pub fn diagnostics(dir: Option<PathBuf>) -> Result<()> {
     if let Some(path) = dir {
         fs::create_dir_all(&path)?;
         let writer = BufWriter::new(fs::File::create_new(path.join("events.jsonl"))?);
         let _ = TRACE_START.set(std::time::Instant::now());
         let _ = EVENTS.set(std::sync::Mutex::new((writer, 0)));
-        let _ = TRACE.set((path, owner, area));
+        let _ = TRACE.set(path);
     }
+    Ok(())
+}
+pub fn bind(owner: Owner) -> Result<Area> {
+    let area = owner.bounds()?;
+    ensure!(
+        area.w >= 100 && area.h >= 100 && owner.pid != std::process::id(),
+        "Invalid target"
+    );
+    trace(
+        "target",
+        &serde_json::json!({"hwnd":owner.hwnd,"pid":owner.pid,"bounds":[area.x,area.y,area.w,area.h]}),
+    )?;
     check_scope(owner, area)?;
     Ok(area)
 }
@@ -107,7 +114,7 @@ pub fn tracing() -> bool {
     TRACE.get().is_some()
 }
 pub fn packet(session: u32, direction: &str, packet: &serde_json::Value) -> Result<()> {
-    if let Some((dir, _, _)) = TRACE.get() {
+    if let Some(dir) = TRACE.get() {
         static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = WRITER.lock().unwrap();
         let mut f = fs::OpenOptions::new()
@@ -128,7 +135,7 @@ pub fn feedback_panel(
     w: i32,
     h: i32,
 ) -> Result<()> {
-    let Some((dir, _, _)) = TRACE.get() else {
+    let Some(dir) = TRACE.get() else {
         return Ok(());
     };
     let path = dir.join("feedback.png");
@@ -178,7 +185,10 @@ pub fn trace_at(event: &str, data: &serde_json::Value, instant: std::time::Insta
     ensure!(out.1 + line.len() <= 16 * 1024 * 1024, "Trace full");
     out.0.write_all(line.as_bytes())?;
     out.1 += line.len();
-    if matches!(event, "step" | "decision" | "verdict") {
+    if matches!(
+        event,
+        "step" | "decision" | "verdict" | "speechUsage" | "heard" | "interrupt"
+    ) {
         out.0.flush()?;
     }
     Ok(())

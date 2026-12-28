@@ -40,6 +40,7 @@ struct Shared {
     ready: AtomicBool,
     stop: tokio::sync::Notify,
     shown: tokio::sync::Notify,
+    presented: tokio::sync::Notify,
 }
 struct Handle {
     state: Arc<Shared>,
@@ -91,6 +92,10 @@ impl Overlay {
         while !self.0.state.ready.load(Relaxed) {
             self.0.state.shown.notified().await;
         }
+    }
+    pub async fn presented(&self) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), self.0.state.presented.notified()).await?;
+        Ok(())
     }
     pub async fn stopped(&self) {
         self.0.state.stop.notified().await;
@@ -354,6 +359,7 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
     let mut width = 0f32;
     let mut reply = None::<Reply>;
     let mut revision = 0;
+    let mut rendered = 0;
     let mut last_line = String::new();
     let mut last_button = None;
     let mut saved_feedback = false;
@@ -533,7 +539,9 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
         fast |= resizing || moving || hearing || animate;
         let capture_panel =
             reporting && !saved_feedback && crate::config::tracing() && !animate && !resizing;
+        let complete = revision > rendered && reply.is_some() && !animate;
         if redraw
+            || complete
             || capture_panel
             || ((last_pose != Some(now_pose) || resizing || width != target || animate)
                 && last_draw.elapsed().as_millis() >= 14)
@@ -586,6 +594,11 @@ fn render(shared: &Shared, rx: &mpsc::Receiver<()>) -> Result<()> {
             if last_button != Some(button) {
                 stop.show(button.0, button.1, n, n, &control)?;
                 last_button = Some(button);
+            }
+            if complete {
+                rendered = revision;
+                crate::config::trace("presented", &serde_json::json!({"revision":rendered}))?;
+                shared.presented.notify_one();
             }
             if capture_panel {
                 saved_feedback = true;

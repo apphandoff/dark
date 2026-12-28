@@ -2,20 +2,18 @@
 
 Build with **.\build.ps1** on Windows x64 using stable Rust, the x86_64-pc-windows-msvc target and MSVC Build Tools. Run **.\build.ps1 check --locked** and **.\build.ps1 test --locked** for local checks.
 
-Keep **.env** beside **dark.exe** with a GEMINI_API_KEY for a project with Gemini 4 Live access. Dark uses the first configured key and cannot check billing. Leave DARK_MIC, DARK_TEXT, DARK_TRACE and DARK_CDP_WS unset for normal use.
+Keep **.env** beside **dark.exe** with Gemini 4 Live credentials under GEMINI_API_* or GEMINI_LIVE_*. Dark reads unique configured keys. It rotates on predicted capacity pressure or a quota response. Keys in one project can share a provider limit. Dark cannot determine billing. Only configure credentials you intend it to use.
 
-## Voice
+## Desktop use
 
-Launch dark, wait for **Listening**, activate the window you want it to work in and speak one request. The foreground window at detected speech onset is the target for that job. Leave it open, visible and at the same size and position. Use a different window for your own work. Click Stop or press Esc twice within 400 ms to exit. A new speech onset cancels pending work. Check the application before retrying interrupted actions.
+Double-click dark.exe, wait for Listening, activate the target and speak. Speech onset retires previous work and binds the foreground window. Leave it open, visible and stationary. To stop, click Stop or press Esc twice within 400 ms. Check interrupted work before trying again.
 
-The microphone streams to Gemini on a separate connection. Dark sends the task and the selected window’s accessibility data to the operator. A live video feed sends the selected window on first observation and on visual changes. A blinking caret alone does not trigger a frame. Avoid sensitive content. Model speech is discarded. An independent model session checks the final observation before dark reports completion. That check can make mistakes.
+For a single text request use `dark.exe --text "your request"` from a launcher that leaves your target in front. Starting it directly in an active terminal targets that terminal. For one spoken request use `dark.exe --pipe` and write mono signed little-endian 16 kHz 16-bit audio to the local named pipe `\\.\pipe\dark.microphone.v1`, then close the writer. No test environment variables are needed.
 
-Normal Windows targets use UI Automation patterns and background window messages. For a dedicated Chromium host, set DARK_CDP_WS to its loopback page WebSocket and DARK_TARGET_PID and DARK_TARGET_HWND to the matching host process and window in decimal. This pins the voice session to that window. Supply only a trusted, matching page and window, as dark cannot authenticate their association. Some controls reject background input. Dark stops on unresolved failures and has no system mouse or keyboard injection fallback. A target application can still change focus itself.
+Dark sends speech, target accessibility data and change-gated window video to Gemini. Avoid sensitive windows. It tries UI Automation and background window messages first. A learned failure on two unchanged background dispatches can enable real Windows input for that executable, window class and action. This can temporarily change focus or move the system cursor. The fallback attempts to restore both and stops if it detects interference. Windows can refuse focus or input. An independent session checks the final observed state. It cannot prove hidden side effects.
 
-## Isolated trials
+## Diagnostics
 
-Run **.\bench\v2\run.ps1 -Prepare** to prepare the pinned TodoMVC files and WebView2 observer. The harness expects the WebView2 assemblies and x64 loader under target\drawing, PowerShell 7, Node, MSVC dumpbin, Python with NumPy and OpenCV, Python 3.11 for the isolated RapidOCR environment, and Microsoft x64 cdb.exe at DARK_CDB or target/v2/debugger/amd64/cdb.exe. The debugger watches cursor-mutating calls in the child process.
+`--trace <new-directory>` saves local events and operator packets, including text, tool calls, usage and window imagery. Voice audio is excluded. Treat the directory as private. Operational logs go to `%LOCALAPPDATA%\dark\dark.log`.
 
-Use **-ProfileUIA** to measure accessibility reads, **-Stage todo** for the structured task and **-Stage canvas** for Excalidraw. Leave the pointer and keyboard idle during measurements. The harness uses a disposable left-side WebView2 window, the unchanged foreground window, and a loopback CDP endpoint for that one page. It provides a single text goal to the same operator loop without opening the microphone. It never attaches to an existing Chrome profile.
-
-Local results under **results\v2** can contain task text, captured window images, browser profiles, input events and raw model usage counters. Keep them private. Runtime diagnostic messages go to **%LOCALAPPDATA%\dark\dark.log**.
+The observer under `bench/prod` uses a disposable Chrome profile without browser debugging, or a separate copy of the Windows classic Notepad binary to avoid reusing existing tabs. It needs Windows PowerShell tooling, .NET Framework, Python and Pillow. It places the chosen application on the left and requires an idle test desktop. Results go to `results/prod`. Inspect the frame strip, raw frames, UIA output and any saved file alongside `python -B bench/prod/audit.py <result-directory>`. Trace checks alone do not score task success.

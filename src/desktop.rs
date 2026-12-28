@@ -121,6 +121,47 @@ impl Drop for Dib {
     }
 }
 
+#[link(name = "dwmapi", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, out: *mut RECT, size: u32) -> i32;
+}
+fn visible_bounds(window: RECT, frame: Option<RECT>) -> Area {
+    let r = frame
+        .filter(|r| r.left < r.right && r.top < r.bottom)
+        .unwrap_or(window);
+    Area {
+        x: r.left,
+        y: r.top,
+        w: r.right - r.left,
+        h: r.bottom - r.top,
+    }
+}
+#[test]
+fn invisible_resize_edges_are_excluded_from_input_and_capture() {
+    let outer = RECT {
+        left: 0,
+        top: 0,
+        right: 960,
+        bottom: 940,
+    };
+    let frame = RECT {
+        left: 9,
+        top: 0,
+        right: 951,
+        bottom: 931,
+    };
+    assert_eq!(
+        visible_bounds(outer, Some(frame)),
+        Area {
+            x: 9,
+            y: 0,
+            w: 942,
+            h: 931
+        }
+    );
+    assert_eq!(visible_bounds(outer, None).w, 960);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
     pub hwnd: isize,
@@ -145,12 +186,11 @@ impl Owner {
             unsafe { GetWindowRect(self.hwnd as HWND, &mut r) },
             "Window bounds",
         )?;
-        Ok(Area {
-            x: r.left,
-            y: r.top,
-            w: r.right - r.left,
-            h: r.bottom - r.top,
-        })
+        let mut frame = RECT::default();
+        let ok = unsafe {
+            DwmGetWindowAttribute(self.hwnd as HWND, 9, &mut frame, size_of::<RECT>() as u32)
+        };
+        Ok(visible_bounds(r, (ok >= 0).then_some(frame)))
     }
 }
 
