@@ -29,6 +29,7 @@ fn keep(lines: &mut VecDeque<String>, line: String) {
 }
 fn state(view: &View) -> u64 {
     let mut h = DefaultHasher::new();
+    (&view.title, view.selection, view.modified).hash(&mut h);
     for n in view.nodes.values() {
         (&n.role, &n.name, &n.value, &n.flags).hash(&mut h);
     }
@@ -88,6 +89,20 @@ impl Job {
             stagnant: 0,
             changes: 0,
         }
+    }
+    fn correct(&mut self, ticket: u64, error: &anyhow::Error) -> Result<()> {
+        self.stagnant += 1;
+        let detail = format!("Rejected without input: {error:#}");
+        keep(&mut self.failures, detail.clone());
+        config::trace(
+            "invalidCall",
+            &json!({"error":detail,"view":ticket,"attempt":self.stagnant}),
+        )?;
+        ensure!(
+            self.stagnant < 3,
+            "Three decisions without progress: {detail}"
+        );
+        Ok(())
     }
     fn reject_verdict(&mut self) {
         keep(
@@ -156,6 +171,7 @@ pub async fn run(
     let mut canvas = target.read().await?.canvas;
     let mut visual = false;
     let mut claims = 0;
+    let mut rejected = None;
     let (w, h) = (target.area.w, target.area.h);
     let mut issued = HashSet::new();
     let mut final_batch = false;
@@ -173,13 +189,18 @@ pub async fn run(
             final_batch = submitted;
             continue;
         }
-        let (reply, audit) = if submitted {
+        let (mut reply, audit) = if submitted {
             (json!({"audit":true}), Some(turn))
         } else {
-            (
-                tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.decide(turn,&job,ticket,&seen)=>r?},
-                None,
-            )
+            let decision = tokio::select! {_=permit.retired()=>bail!("Interrupted"), r=model.decide(turn,&job,ticket,&seen)=>r};
+            match decision {
+                Ok(reply) => (reply, None),
+                Err(e) if crate::model::invalid_call(&e) => {
+                    job.correct(ticket, &e)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         };
         ensure!(permit.active(), "Interrupted");
         if reply["unseen"] == true {
@@ -187,6 +208,19 @@ pub async fn run(
             ensure!(job.stagnant < 3, "No image in model input");
             continue;
         }
+        let actions = if submitted {
+            Vec::new()
+        } else {
+            match crate::model::validate_call(
+                &mut reply, ticket, image, w, h, &seen.view, &job.goal,
+            ) {
+                Ok(actions) => actions,
+                Err(e) => {
+                    job.correct(ticket, &e)?;
+                    continue;
+                }
+            }
+        };
         if let Some(s) = reply["feedback"].as_str().filter(|v| !v.is_empty()) {
             config::log("model-feedback", s);
             target.ui.feedback()
@@ -196,6 +230,10 @@ pub async fn run(
             .map(Vec::as_slice)
             .unwrap_or_default();
         if lines.is_empty() && (reply["done"] == true || reply["audit"] == true) {
+            if rejected.as_ref() == Some(&seen.view) && !image {
+                job.correct(ticket,&anyhow::anyhow!("Same rejected document. Check exact text, whitespace and modified state. Correct the mismatch before done."))?;
+                continue;
+            }
             let (turn, seen) = if let Some(turn) = audit {
                 (turn, seen)
             } else {
@@ -214,26 +252,26 @@ pub async fn run(
             let reason = verdict["reason"]
                 .as_str()
                 .context("Verifier omitted finding")?;
-            if verdict["pass"] == true {
+            if verdict["pass"] == true && !reason.trim().is_empty() {
                 ensure!(
                     target.matches(&seen).await? && permit.active(),
                     "State changed during verification"
                 );
+                config::trace(
+                    "verified",
+                    &json!({"view":ticket,"reason":reason,"confirmed":job.changes}),
+                )?;
                 return Ok(reason.to_owned());
             }
             ensure!(claims < 2, "Verification failed: {reason}");
+            rejected = Some(seen.view);
             job.reject_verdict();
             continue;
         }
         if lines.is_empty() && reply["look"] == true {
-            ensure!(!image, "No further evidence available");
             visual = true;
             continue;
         }
-        ensure!(
-            (1..=48).contains(&lines.len()),
-            "Missing or oversized action batch"
-        );
         if !target.matches(&seen).await? {
             job.stagnant += 1;
             ensure!(job.stagnant < 3, "Target keeps changing");
@@ -244,69 +282,62 @@ pub async fn run(
             continue;
         }
         let mut current = seen.view;
-        let allowed: HashSet<_> = current.nodes.keys().copied().collect();
         visual = image;
         let initial_count = job.changes;
+        let mut saved = false;
         job.remaining.clear();
-        for (index, line) in lines.iter().enumerate() {
-            let encoded = line.to_string();
+        for (index, a) in actions.iter().enumerate() {
+            let encoded = lines[index].to_string();
             let line = encoded.as_str();
-            let a = match Action::parse(line, w, h) {
-                Ok(a) => a,
-                Err(e) => {
-                    job.interrupted_plan(&lines[index + 1..]);
-                    job.record((state(&current), line.to_owned()), line, Err(e))?;
-                    break;
-                }
-            };
-            let signature = (state(&current), identity(&a, &current));
-            let patch = location(&a, &current)
-                .and_then(|p| target.video().borrow().as_ref().map(|frame| frame.patch(p)));
-            if let Some(ref now) = patch {
-                ensure!(
-                    !job.failed_points
-                        .iter()
-                        .any(|(action, old)| action == &signature.1 && !old.changed(now)),
-                    "No new evidence at failed target"
-                );
-            }
-            ensure!(
-                !job.blocked.contains(&signature) || image && patch.is_some(),
-                "Stopped repeated failed action"
-            );
-            ensure!(
-                issued.insert(signature.clone()) || image,
-                "Repeated input cycle"
-            );
-            let result = if a.id.is_some_and(|id| !allowed.contains(&id)) {
-                Err(anyhow::anyhow!("Handle absent from decision view"))
-            } else if a.x.is_some() && !image {
-                Err(anyhow::anyhow!("Use a visible handle or request look"))
+            let signature = (state(&current), identity(a, &current));
+            let patch =
+                a.x.zip(a.y)
+                    .and_then(|(x, y)| seen.frame.as_ref().map(|frame| frame.patch([x, y])));
+            let dead_pixel = patch.as_ref().is_some_and(|now| {
+                job.failed_points
+                    .iter()
+                    .any(|(action, old)| action == &signature.1 && !old.changed(now))
+            });
+            let repeated = patch.is_none()
+                && (job.blocked.contains(&signature) || !issued.insert(signature.clone()));
+            let result = if repeated || dead_pixel {
+                Err(anyhow::anyhow!(
+                    "Same action and state. Inspect the new view before choosing a different action."
+                ))
             } else {
-                target.step(&current, &a, &permit.cancelled, image).await
+                config::trace(
+                    "primitive",
+                    &json!({"view":ticket,"index":index,"action":lines[index]}),
+                )?;
+                target
+                    .step(&current, a, &permit.cancelled, seen.frame.as_ref())
+                    .await
             };
             if result.is_err()
+                && !dead_pixel
                 && let Some(patch) = patch
             {
                 job.failed_points.push((signature.1.clone(), patch));
             }
-            let receipt = confirmed_step(line, &a, &current);
+            let receipt = confirmed_step(line, a, &current);
             match job.record(signature, line, result)? {
                 Some(next) => {
                     if let Some(last) = job.steps.back_mut() {
                         *last = receipt;
                     }
+                    saved = crate::target::saved(&current, &next);
                     current = next;
                 }
                 None => {
-                    job.interrupted_plan(&lines[index + 1..]);
-                    visual = true;
+                    job.interrupted_plan(&lines[index..]);
+                    visual = a.x.is_some() || current.canvas;
                     break;
                 }
             }
         }
         canvas = current.canvas;
-        final_batch = reply["done"] == true && job.changes - initial_count == lines.len() as u32;
+        final_batch =
+            (saved || reply["done"] == true) && job.changes - initial_count == lines.len() as u32;
     }
     bail!("Decision limit reached")
 }
@@ -410,4 +441,39 @@ mod tests {
         assert!(job.steps.front().unwrap().contains("entry-0"));
         assert!(!job.steps.iter().any(|s| s.contains("id")));
     }
+}
+
+#[test]
+fn corrections_require_new_ticket_and_keep_goal_without_committing_prefix() {
+    let mut job = Job::new("write a note".into());
+    let call = |ticket, tail| {
+        let mut packet =
+            json!({"view":ticket,"done":false,"steps":[{"op":"type","arg":"first"},tail]});
+        crate::model::validate_call(
+            &mut packet,
+            2,
+            false,
+            500,
+            500,
+            &View::default(),
+            "write a note",
+        )
+    };
+    for (i, tail) in [
+        json!({"op":"press","steps":100}),
+        json!({"op":"type","arg":"x","ms":2}),
+        json!({"op":"press","arg":"Ctrl+"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = call(2, tail).unwrap_err();
+        assert_eq!(job.correct(2, &error).is_ok(), i < 2);
+        assert!(job.steps.is_empty() && job.changes == 0 && job.goal == "write a note");
+    }
+    assert!(call(2, json!({"op":"type","arg":r"one\ntwo"})).is_err());
+    assert!(call(2, json!({"op":"type","arg":"one\ntwo"})).is_ok());
+    let valid = json!({"op":"press","arg":"Enter"});
+    assert!(call(1, valid.clone()).is_err());
+    assert_eq!(call(2, valid).unwrap().len(), 2);
 }

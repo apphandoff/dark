@@ -1,6 +1,6 @@
 use crate::{
     desktop::{Area, Owner},
-    surface::{Action, Node},
+    surface::{Action, Node, View},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -9,21 +9,22 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        System::{
-            Com::*,
-            Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VariantToInt32Array},
-        },
-        UI::Accessibility::*,
+use windows::Win32::{
+    Foundation::HWND,
+    System::{
+        Com::*,
+        Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VariantToInt32Array},
     },
-    core::BSTR,
+    UI::Accessibility::*,
 };
 use windows_sys::Win32::{
     Foundation::POINT,
     Graphics::Gdi::ScreenToClient,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::{EM_GETMODIFY, EM_GETSEL, EM_SETSEL},
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 pub(crate) struct Drag {
@@ -80,7 +81,6 @@ pub struct Access {
     cache: IUIAutomationCacheRequest,
     condition: IUIAutomationCondition,
     elements: HashMap<String, IUIAutomationElement>,
-    last: Option<Owner>,
     _apartment: Apartment,
 }
 
@@ -163,6 +163,80 @@ fn retry_read<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
     unreachable!()
 }
 
+fn message(target: Owner, msg: u32, wp: usize, lp: isize) -> Result<usize> {
+    let mut result = 0;
+    ensure!(
+        Owner::of(target.hwnd) == Some(target)
+            && unsafe {
+                SendMessageTimeoutW(
+                    target.hwnd as _,
+                    msg,
+                    wp,
+                    lp,
+                    SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                    250,
+                    &mut result,
+                )
+            } != 0,
+        "Window message outcome unknown"
+    );
+    Ok(result)
+}
+
+fn standard_edit(target: Owner) -> bool {
+    let mut buf = [0; 64];
+    let len = unsafe { GetClassNameW(target.hwnd as _, buf.as_mut_ptr(), buf.len() as _) };
+    String::from_utf16_lossy(&buf[..len as usize]).eq_ignore_ascii_case("edit")
+}
+
+fn accelerator(owner: Owner, keys: &[u16]) -> Result<u32> {
+    let mut found = None;
+    unsafe {
+        let bar = GetMenu(owner.hwnd as _);
+        ensure!(!bar.is_null(), "No native menu. Use a visible control.");
+        for index in 0..GetMenuItemCount(bar) {
+            let menu = GetSubMenu(bar, index);
+            if menu.is_null() {
+                continue;
+            }
+            for pos in 0..GetMenuItemCount(menu) {
+                let mut buf = [0; 256];
+                let len = GetMenuStringW(
+                    menu,
+                    pos as _,
+                    buf.as_mut_ptr(),
+                    buf.len() as _,
+                    MF_BYPOSITION,
+                );
+                let label = String::from_utf16_lossy(&buf[..len as usize]);
+                let Some((_, shortcut)) = label.rsplit_once('\t') else {
+                    continue;
+                };
+                if shortcut
+                    .split('+')
+                    .map(virtual_key)
+                    .collect::<Result<Vec<_>>>()
+                    .ok()
+                    .as_deref()
+                    != Some(keys)
+                {
+                    continue;
+                }
+                let id = GetMenuItemID(menu, pos);
+                ensure!(
+                    id <= 65535
+                        && GetMenuState(menu, pos as _, MF_BYPOSITION) & (MF_DISABLED | MF_GRAYED)
+                            == 0
+                        && found.is_none(),
+                    "Ambiguous or disabled accelerator"
+                );
+                found = Some(id);
+            }
+        }
+    }
+    found.context("No matching accelerator. Use the visible menu.")
+}
+
 impl Access {
     pub fn open(owner: Owner, area: Area) -> Result<Self> {
         unsafe {
@@ -199,7 +273,6 @@ impl Access {
                 cache,
                 condition,
                 elements: HashMap::new(),
-                last: None,
                 _apartment: apartment,
             })
         }
@@ -225,6 +298,7 @@ impl Access {
         let a = self.area;
         let mut visual = false;
         let mut document = false;
+        let focus = self.focused_child();
         let mut content = false;
         unsafe {
             let root = self.uia.ElementFromHandle(HWND(self.owner.hwnd as _))?;
@@ -301,7 +375,12 @@ impl Access {
                 }
                 let key = identity(el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId)?)?;
                 let enabled = el.CachedIsEnabled()?.as_bool();
-                let focused = el.CachedHasKeyboardFocus()?.as_bool();
+                let focused = el.CachedHasKeyboardFocus()?.as_bool()
+                    || focus.is_some_and(|child| {
+                        el.CachedNativeWindowHandle()
+                            .is_ok_and(|hwnd| hwnd.0 as isize == child.hwnd)
+                            && [UIA_DocumentControlTypeId, UIA_EditControlTypeId].contains(&ty)
+                    });
                 ensure!(
                     elements.insert(key.clone(), el).is_none(),
                     "Duplicate UIA identity"
@@ -378,6 +457,8 @@ impl Access {
             };
             if thread != 0
                 && GetGUIThreadInfo(thread, &mut info) != 0
+                && info.hwndActive == hwnd
+                && info.hwndMenuOwner.is_null()
                 && IsChild(hwnd, info.hwndFocus) != 0
             {
                 Owner::of(info.hwndFocus as isize)
@@ -385,6 +466,66 @@ impl Access {
                 None
             }
         }
+    }
+
+    pub fn read_focus(&self, view: &mut View) -> Result<()> {
+        let mut title = [0; 512];
+        let n =
+            unsafe { GetWindowTextW(self.owner.hwnd as _, title.as_mut_ptr(), title.len() as _) };
+        view.title = String::from_utf16_lossy(&title[..n as usize]);
+        let Some(focus) = self.focused_child() else {
+            return Ok(());
+        };
+        let Some(node) = view.nodes.values().find(|n| {
+            n.flags == "focused=true"
+                && matches!(
+                    n.role.as_str(),
+                    "document" | "edit" | "textbox" | "searchbox"
+                )
+        }) else {
+            return Ok(());
+        };
+        let el = self
+            .elements
+            .get(&node.key)
+            .context("Expired focused editor")?;
+        if standard_edit(focus)
+            && unsafe { el.CachedNativeWindowHandle()?.0 as isize } == focus.hwnd
+        {
+            let range = message(focus, EM_GETSEL, 0, 0)?;
+            ensure!(range < u32::MAX as usize, "Selection out of range");
+            view.selection = Some([range & 65535, range >> 16]);
+            view.modified = Some(message(focus, EM_GETMODIFY, 0, 0)? != 0);
+            if crate::config::tracing() {
+                crate::config::trace(
+                    "editor",
+                    &serde_json::json!({"hwnd":focus.hwnd,"runtimeId":node.key,"selection":view.selection,"modified":view.modified,"foreground":Owner::foreground()==Some(self.owner)}),
+                )?;
+            }
+        } else {
+            view.selection = unsafe {
+                (|| -> windows::core::Result<_> {
+                    let pattern =
+                        el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+                    let ranges = pattern.GetSelection()?;
+                    if ranges.Length()? != 1 {
+                        return Ok(None);
+                    }
+                    let selected = ranges.GetElement(0)?;
+                    let prefix = pattern.DocumentRange()?;
+                    prefix.MoveEndpointByRange(
+                        TextPatternRangeEndpoint_End,
+                        &selected,
+                        TextPatternRangeEndpoint_Start,
+                    )?;
+                    let start = prefix.GetText(4097)?.len();
+                    Ok(Some([start, start + selected.GetText(4097)?.len()]))
+                })()
+                .ok()
+                .flatten()
+            };
+        }
+        Ok(())
     }
 
     pub fn dispatch(
@@ -434,14 +575,17 @@ impl Access {
                 if handle != 0 {
                     native = Some(Owner::of(handle).context("Native control is gone")?);
                 }
-                if a.op == "press" {
+                if matches!(a.op.as_str(), "type" | "press") {
                     ensure!(
-                        native.is_some() || el.CurrentHasKeyboardFocus()?.as_bool(),
+                        el.CurrentHasKeyboardFocus()?.as_bool()
+                            || native.is_some_and(|owner| self.focused_child() == Some(owner)
+                                && el
+                                    .CurrentNativeWindowHandle()
+                                    .is_ok_and(|hwnd| hwnd.0 as isize == owner.hwnd)),
                         "Key target lost focus"
                     );
                 }
                 if !messages && a.op == "click" {
-                    self.last = None;
                     if let Ok(p) =
                         el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                     {
@@ -460,46 +604,53 @@ impl Access {
                         live(cancelled)?;
                         return Ok(p.Invoke()?);
                     }
-                } else if !messages
-                    && a.op == "type"
-                    && let Ok(p) =
-                        el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                {
-                    ensure!(!p.CurrentIsReadOnly()?.as_bool(), "Field is read-only");
-                    let value = BSTR::from(a.text.as_deref().context("Missing text")?);
-                    live(cancelled)?;
-                    p.SetValue(&value)?;
-                    self.last = native.or_else(|| {
-                        point.and_then(|p| self.screen(p).ok().and_then(|pt| self.child(pt).ok()))
-                    });
-                    return Ok(());
                 }
             }
         }
         let screen = point.map(|p| self.screen(p)).transpose()?;
-        let target = if let Some(h) = native {
+        let keyboard = matches!(a.op.as_str(), "type" | "press");
+        let target = if keyboard {
+            let focused = self.focused_child().context("No focused child window")?;
+            ensure!(
+                native.is_none_or(|h| h == focused || h == self.owner),
+                "Focused window changed"
+            );
+            focused
+        } else if let Some(h) = native {
             h
         } else if let Some(pt) = screen {
             self.child(pt)?
         } else {
-            self.focused_child().or(self.last).unwrap_or(self.owner)
+            bail!("Missing current target")
         };
         let h = target.hwnd as _;
-        let post = |msg, wp, lp| -> Result<()> {
+        let deliver = |msg, wp, lp, synchronous| -> Result<()> {
             self.validate()?;
             ensure!(
                 Owner::of(target.hwnd) == Some(target)
                     && (target == self.owner || unsafe { IsChild(self.owner.hwnd as _, h) } != 0),
                 "Window target detached"
             );
-            ensure!(
-                unsafe { PostMessageW(h, msg, wp, lp) } != 0,
-                "Window input failed: {}",
-                std::io::Error::last_os_error()
-            );
+            if keyboard && msg != WM_KEYUP {
+                ensure!(
+                    self.focused_child() == Some(target),
+                    "Focus changed during keyboard input"
+                );
+            }
+            if synchronous {
+                message(target, msg, wp, lp)?;
+            } else {
+                ensure!(
+                    unsafe { PostMessageW(h, msg, wp, lp) } != 0,
+                    "Window input failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
             events.set(events.get() + 1);
             Ok(())
         };
+        let post = |msg, wp, lp| deliver(msg, wp, lp, false);
+        let send_key = |msg, wp, lp| deliver(msg, wp, lp, true);
         live(cancelled)?;
         match a.op.as_str() {
             "type" => {
@@ -510,7 +661,7 @@ impl Access {
                     .encode_utf16()
                 {
                     live(cancelled)?;
-                    post(WM_CHAR, c as usize, 1)?;
+                    deliver(WM_CHAR, c as usize, 1, !messages)?;
                 }
             }
             "press" => {
@@ -521,23 +672,29 @@ impl Access {
                     .split('+')
                     .map(virtual_key)
                     .collect::<Result<Vec<_>>>()?;
-                let mut down = Vec::new();
-                let result = (|| -> Result<()> {
-                    for key in keys {
-                        live(cancelled)?;
-                        let data = 1
-                            | ((unsafe { MapVirtualKeyW(key as _, MAPVK_VK_TO_VSC) } as isize)
-                                << 16);
-                        post(WM_KEYDOWN, key as usize, data)?;
-                        down.push((key, data));
+                match keys.as_slice() {
+                    [VK_CONTROL, VK_A] if standard_edit(target) => send_key(EM_SETSEL, 0, -1)?,
+                    [key @ (VK_RETURN | VK_BACK | VK_SPACE)] if standard_edit(target) => {
+                        send_key(WM_CHAR, *key as usize, 1)?
                     }
-                    Ok(())
-                })();
-                let mut release = Ok(());
-                for (key, data) in down.into_iter().rev() {
-                    release = release.and(post(WM_KEYUP, key as usize, data | 0xc0000000));
+                    [key] => {
+                        let data = 1
+                            | ((unsafe { MapVirtualKeyW(*key as _, MAPVK_VK_TO_VSC) } as isize)
+                                << 16);
+                        post(WM_KEYDOWN, *key as usize, data)?;
+                        post(WM_KEYUP, *key as usize, data | 0xc0000000)?;
+                    }
+                    _ => {
+                        let id = accelerator(self.owner, &keys)?;
+                        live(cancelled)?;
+                        ensure!(
+                            self.focused_child() == Some(target),
+                            "Focus changed before accelerator"
+                        );
+                        message(self.owner, WM_COMMAND, (1 << 16) | id as usize, 0)?;
+                        events.set(events.get() + 1);
+                    }
                 }
-                result.and(release)?;
             }
             "scroll" => {
                 let pt = screen.context("Missing scroll point")?;
@@ -589,7 +746,6 @@ impl Access {
                     mouse(WM_LBUTTONDBLCLK, 1, p)?;
                     mouse(WM_LBUTTONUP, 0, p)?;
                 }
-                self.last = Some(target);
             }
             _ => bail!("Unsupported native action"),
         }

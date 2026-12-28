@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::time::{Duration, Instant, timeout_at};
+use tokio::time::{Duration, Instant};
 
 fn editor(view: &View) -> Option<(u64, &Node)> {
     view.nodes
@@ -25,27 +25,130 @@ fn editor(view: &View) -> Option<(u64, &Node)> {
         })
         .map(|(id, n)| (*id, n))
 }
+fn expected_edit(view: &View, a: &Action) -> Option<(String, usize)> {
+    let (id, old) = editor(view)?;
+    if a.id.is_some_and(|v| v != id) {
+        return None;
+    }
+    let mut value: Vec<_> = old.value.encode_utf16().collect();
+    let [mut start, mut end] = view
+        .selection
+        .or_else(|| value.is_empty().then_some([0, 0]))?;
+    if end > value.len() || start > end {
+        return None;
+    }
+    let text = match (
+        a.op.as_str(),
+        a.key.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
+    ) {
+        ("type", _) => a.text.as_ref()?.replace('\n', "\r\n"),
+        ("press", "enter" | "return") => "\r\n".into(),
+        ("press", "space") => " ".into(),
+        ("press", "backspace" | "back_space" | "back") => {
+            if start == end {
+                start = start.checked_sub(1)?;
+                if start > 0
+                    && (value[start - 1..end] == [13, 10]
+                        || (0xdc00..=0xdfff).contains(&value[start]))
+                {
+                    start -= 1;
+                }
+            }
+            String::new()
+        }
+        ("press", "delete" | "del") => {
+            if start == end {
+                if end == value.len() {
+                    return None;
+                }
+                end += 1;
+                if value.get(start..end + 1) == Some(&[13, 10])
+                    || (0xd800..=0xdbff).contains(&value[start])
+                {
+                    end += 1;
+                }
+            }
+            String::new()
+        }
+        _ => return None,
+    };
+    if end > value.len() {
+        return None;
+    }
+    value.splice(start..end, text.encode_utf16());
+    Some((
+        String::from_utf16(&value).ok()?,
+        start + text.encode_utf16().count(),
+    ))
+}
+
+pub(crate) fn saved(before: &View, next: &View) -> bool {
+    let cleared = before.modified == Some(true) && next.modified == Some(false);
+    let unmarked =
+        before.title.strip_prefix('*') == Some(next.title.as_str()) && !next.title.is_empty();
+    (cleared || unmarked)
+        && (unmarked || before.title == next.title)
+        && next.modified != Some(true)
+        && !next.title.starts_with('*')
+        && editor(before)
+            .is_some_and(|(id, old)| next.nodes.get(&id).is_some_and(|n| n.value == old.value))
+}
+
 fn semantic_delta(before: &View, next: &View, action: &Action) -> bool {
-    if action.op == "type" && action.id.is_none() {
-        return editor(before).is_some_and(|(id, old)| {
-            next.nodes.get(&id).is_some_and(|new| {
-                old.value != new.value
-                    && action.text.as_ref().is_some_and(|t| new.value.contains(t))
-            })
-        });
-    }
-    if before.nodes == next.nodes && before.canvas == next.canvas {
-        return false;
-    }
-    if action.op == "type"
-        && let (Some(id), Some(text)) = (action.id, action.text.as_deref())
-    {
-        let Some(updated) = next.nodes.get(&id) else {
+    if matches!(action.op.as_str(), "type" | "press") {
+        let Some((id, old)) = editor(before) else {
             return false;
         };
-        return updated.value == text && before.nodes.get(&id).is_some_and(|n| n.value != text);
+        if action.id.is_some_and(|target| target != id) {
+            return false;
+        }
+        let Some((new_id, new)) = editor(next) else {
+            return false;
+        };
+        if id != new_id || old.key != new.key {
+            return false;
+        }
+        if let Some((expected, caret)) = expected_edit(before, action) {
+            return old.value != new.value
+                && new.value == expected
+                && (next.selection == Some([caret, caret])
+                    || before.selection.is_none() && next.selection.is_none());
+        }
+        let chord = action
+            .key
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .replace("control", "ctrl");
+        return match chord.as_str() {
+            "ctrl+s" => saved(before, next),
+            "ctrl+a" => {
+                old.value == new.value
+                    && !old.value.is_empty()
+                    && before.selection != next.selection
+                    && next.selection == Some([0, new.value.encode_utf16().count()])
+            }
+            _ => false,
+        };
     }
-    true
+    let Some(id) = action.id else { return false };
+    let Some(node) = before.nodes.get(&id) else {
+        return false;
+    };
+    if action.op != "click" {
+        return false;
+    }
+    if node.role == "menu item" {
+        return next.nodes.iter().any(|(key, n)| {
+            n.role == "menu" && n.name == node.name && !before.nodes.contains_key(key)
+        }) || (!next.nodes.contains_key(&id) && saved(before, next));
+    }
+    next.nodes.get(&id).is_some_and(|n| {
+        matches!(
+            (node.value.as_str(), n.value.as_str()),
+            ("checked", "unchecked") | ("unchecked", "checked") | ("", "selected")
+        )
+    })
 }
 
 enum Route {
@@ -109,7 +212,10 @@ impl Target {
                     let empty = nodes
                         .iter()
                         .all(|v| v.name.is_empty() && v.value.is_empty());
-                    let view = self.registry.update(nodes, canvas || empty);
+                    let mut view = self.registry.update(nodes, canvas || empty);
+                    if let Route::Native(h) = &self.route {
+                        h.read_focus(&mut view)?;
+                    }
                     config::trace(
                         "read",
                         &serde_json::json!({"source":source,"us":at.elapsed().as_micros(),"count":view.nodes.len(),"canvas":view.canvas,"attempt":attempt}),
@@ -147,7 +253,7 @@ impl Target {
     }
     pub async fn matches(&mut self, seen: &Observation) -> Result<bool> {
         let current = self.read().await?;
-        if current.canvas != seen.view.canvas || current.nodes != seen.view.nodes {
+        if current != seen.view {
             return Ok(false);
         }
         if seen.visual
@@ -198,38 +304,81 @@ impl Target {
         before: &View,
         a: &Action,
         cancel: &AtomicBool,
-        image: bool,
+        image: Option<&Sample>,
     ) -> Result<View> {
-        let refreshed;
-        let before = if !image && a.op == "type" && a.id.is_none() && editor(before).is_none() {
-            let until = Instant::now() + Duration::from_secs(2);
-            refreshed = timeout_at(until, async {
-                loop {
-                    ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
-                    let current = self.read().await?;
-                    if editor(&current).is_some() {
-                        return Ok::<_, anyhow::Error>(current);
-                    }
-                    self.feed.fresh(Instant::now(), until).await?;
-                }
-            })
-            .await
-            .context("No focused editor. Open an editor before typing.")??;
-            &refreshed
-        } else {
-            before
-        };
-        let node = before.target(a)?;
-        let mut mode = if self.app.as_ref().is_some_and(|app| app.learned(&a.op)) {
+        let keyboard = matches!(a.op.as_str(), "type" | "press");
+        let mut mode = if a.op != "type" && self.app.as_ref().is_some_and(|app| app.learned(&a.op))
+        {
             2
         } else {
             0
         };
         loop {
-            let old = self.feed.latest();
-            let visual = image
-                || a.op != "type"
-                    && (before.canvas || a.x.is_some() || a.op == "press" || a.op == "scroll");
+            ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
+            let current = self.read().await?;
+            if mode != 0 && semantic_delta(before, &current, a) {
+                config::trace(
+                    "lateEffect",
+                    &serde_json::json!({"action":a,"after":current.text()}),
+                )?;
+                return Ok(current);
+            }
+            let node = if keyboard {
+                let focused = |v: &View| {
+                    v.nodes.iter().find_map(|(id, n)| {
+                        n.flags
+                            .split_whitespace()
+                            .any(|f| f == "focused=true")
+                            .then_some(*id)
+                    })
+                };
+                let id = focused(&current).context("Reacquire focus before keyboard input")?;
+                ensure!(
+                    current
+                        .nodes
+                        .values()
+                        .filter(|n| n.flags.split_whitespace().any(|f| f == "focused=true"))
+                        .count()
+                        == 1,
+                    "Ambiguous focus. Inspect current controls."
+                );
+                ensure!(
+                    focused(before) == Some(id)
+                        && a.id.is_none_or(|target| target == id)
+                        && before.nodes.get(&id) == current.nodes.get(&id)
+                        && before.selection == current.selection
+                        && before.title == current.title
+                        && before.modified == current.modified,
+                    "Keyboard target or selection changed. Inspect fresh view."
+                );
+                if a.op == "type" {
+                    ensure!(
+                        expected_edit(&current, a).is_some(),
+                        "Reacquire a readable editor and selection before typing"
+                    );
+                }
+                current.nodes.get(&id)
+            } else if let Some(id) = a.id {
+                let node = current.target(a)?.context("No target")?;
+                ensure!(
+                    before.nodes.get(&id) == Some(node),
+                    "Control changed before dispatch"
+                );
+                Some(node)
+            } else {
+                let prior = image.context("No current pixels")?;
+                ensure!(
+                    !prior.changed(&self.frame().await?),
+                    "Pixels changed. Reobserve."
+                );
+                None
+            };
+            if config::tracing() {
+                config::trace(
+                    "dispatch",
+                    &serde_json::json!({"action":a,"mode":mode,"before":current.text(),"expectedEdit":expected_edit(&current,a)}),
+                )?;
+            }
             let start = Instant::now();
             self.ui.acting(true);
             let result = self.send(a, node, cancel, mode).await;
@@ -250,84 +399,81 @@ impl Target {
                 }
             };
             let sent = Instant::now();
-            let navigation = node.is_some_and(|n| n.role.eq_ignore_ascii_case("link"));
-            let deadline = sent + Duration::from_secs(if navigation { 5 } else { 2 });
+            let edit = keyboard && expected_edit(&current, a).is_some();
+            let deadline = sent + Duration::from_millis(if edit { 350 } else { 650 });
             let mut attempts = 0;
             loop {
-                ensure!(!cancel.load(Ordering::Acquire), "interrupted");
-                let next = timeout_at(
-                    deadline.max(Instant::now() + Duration::from_millis(350)),
-                    self.read(),
-                )
-                .await
-                .context("Readback deadline")??;
-                let semantic = semantic_delta(before, &next, a);
-                let mut pixels = false;
-                if !semantic
-                    && visual
-                    && let Some(prev) = &old
-                {
-                    let end = deadline.min(Instant::now() + Duration::from_millis(100));
-                    pixels = self.feed.changed(prev, start, end).await.is_ok();
-                }
+                ensure!(!cancel.load(Ordering::Acquire), "Interrupted");
+                let next = self.read().await?;
                 attempts += 1;
-                if semantic || pixels || Instant::now() >= deadline {
-                    let changed = semantic || pixels;
-                    let unchanged = !changed
-                        && before.nodes == next.nodes
-                        && old
-                            .as_ref()
-                            .zip(self.feed.latest())
-                            .is_some_and(|(prev, last)| last.at >= sent && !prev.changed(&last));
+                let semantic = semantic_delta(&current, &next, a);
+                let unchanged = current == next;
+                let different_edit = edit
+                    && editor(&current).map(|(id, n)| (id, &n.value))
+                        != editor(&next).map(|(id, n)| (id, &n.value));
+                let pixels = if !keyboard && let Some(prior) = image {
+                    self.feed
+                        .latest()
+                        .is_some_and(|frame| frame.at >= sent && prior.changed(&frame))
+                } else {
+                    false
+                };
+                if semantic
+                    || pixels
+                    || different_edit
+                    || Instant::now() >= deadline
+                    || (!keyboard && !unchanged)
+                {
+                    if config::tracing() {
+                        config::trace(
+                            "step",
+                            &serde_json::json!({"op":a.op,"action":a,"tier":tier,"unchanged":unchanged,"id":a.id,"dispatchUs":(sent-start).as_micros(),"deltaUs":sent.elapsed().as_micros(),"semantic":semantic,"pixels":pixels,"reads":attempts,"after":next.text()}),
+                        )?;
+                    }
                     if let Some(app) = &self.app {
                         app.observe(
                             &a.op,
                             tier == 2,
-                            if tier == 2 { changed } else { !unchanged },
+                            semantic || tier != 2 && (!unchanged || pixels),
                         );
                     }
-                    config::trace(
-                        "step",
-                        &serde_json::json!({"op":a.op,"tier":tier,"unchanged":unchanged,"id":a.id,"dispatchUs":(sent-start).as_micros(),"deltaUs":sent.elapsed().as_micros(),"semantic":semantic,"pixels":pixels,"reads":attempts}),
-                    )?;
-                    if changed {
+                    if semantic {
                         return Ok(next);
                     }
-                    let safe = unchanged
-                        && match a.op.as_str() {
-                            "type" => editor(before).is_some_and(|(id, n)| {
-                                a.id.is_none_or(|target| target == id) && n.value.is_empty()
-                            }),
-                            "click" => node.is_some_and(|n| {
-                                matches!(n.value.as_str(), "checked" | "unchecked")
-                                    || matches!(
-                                        n.role.as_str(),
-                                        "edit" | "textbox" | "searchbox" | "tab item"
-                                    )
-                            }),
-                            "scroll" => true,
-                            "press" => a.key.as_deref().is_some_and(|key| {
-                                key.chars().count() == 1 && editor(before).is_none()
-                            }),
-                            "drag" | "double" => image,
-                            _ => false,
-                        };
-                    if safe
-                        && mode == 0
+                    if unchanged
+                        && !pixels
+                        && tier == 1
                         && matches!(self.route, Route::Native(_))
-                        && !self.app.as_ref().is_some_and(|app| app.learned(&a.op))
+                        && a.op == "type"
+                        && current.selection.is_some()
+                        && current.modified.is_some()
                     {
-                        mode = 1;
+                        if mode == 0 {
+                            mode = 1;
+                        } else if mode == 1
+                            && self.app.as_ref().is_some_and(|app| app.learned(&a.op))
+                            && node.is_some_and(|n| n.value.is_empty())
+                        {
+                            mode = 2;
+                        } else {
+                            bail!("Typing had no effect. Reacquire editor from fresh view.")
+                        }
+                        config::trace(
+                            "reacquire",
+                            &serde_json::json!({"action":a,"mode":mode,"reason":"unchanged editor and selection"}),
+                        )?;
                         break;
                     }
-                    if safe && tier == 1 && self.app.as_ref().is_some_and(|app| app.learned(&a.op))
-                    {
-                        mode = 2;
-                        break;
+                    if different_edit {
+                        bail!(
+                            "Editor differs from expected edit. Inspect current text, correct only the difference."
+                        )
                     }
-                    bail!("no state delta");
+                    bail!("Effect unconfirmed. Inspect current state before continuing.")
                 }
-                if !visual || old.is_none() {
+                if let Some(prior) = image.filter(|_| !keyboard) {
+                    let _ = self.feed.changed(prior, sent, deadline).await;
+                } else {
                     if let Err(e) = self.feed.fresh(Instant::now(), deadline).await
                         && Instant::now() < deadline
                     {
@@ -350,14 +496,20 @@ fn focus_without_text_cannot_commit_an_entry() {
         flags: "focused=true".into(),
         point: Some([10, 10]),
     };
-    let mut before = registry.update(vec![node("")], false);
-    before.nodes.get_mut(&1).unwrap().flags.clear();
+    let before = registry.update(vec![node("")], false);
     let a = Action {
         op: "type".into(),
         id: Some(1),
         text: Some("summer".into()),
         ..Default::default()
     };
+    let mut blurred = before.clone();
+    blurred.nodes.get_mut(&1).unwrap().flags.clear();
+    assert!(!semantic_delta(
+        &blurred,
+        &registry.update(vec![node("summer")], false),
+        &a
+    ));
     for v in ["", "sum", "other"] {
         assert!(!semantic_delta(
             &before,
@@ -370,6 +522,30 @@ fn focus_without_text_cannot_commit_an_entry() {
         &registry.update(vec![node("summer")], false),
         &a
     ));
+}
+
+#[test]
+fn unrelated_uia_changes_do_not_confirm_typed_text() {
+    let mut registry = Registry::default();
+    let node = |value: &str, flags: &str| Node {
+        key: "editor".into(),
+        role: "document".into(),
+        name: "Text Editor".into(),
+        value: value.into(),
+        flags: flags.into(),
+        point: Some([10, 10]),
+    };
+    let before = registry.update(vec![node("", "focused=true")], false);
+    let action = Action {
+        op: "type".into(),
+        id: Some(1),
+        text: Some("launch".into()),
+        ..Default::default()
+    };
+    let unrelated = registry.update(vec![node("", "focused=true changed")], false);
+    assert!(!semantic_delta(&before, &unrelated, &action));
+    let typed = registry.update(vec![node("launch", "focused=true")], false);
+    assert!(semantic_delta(&before, &typed, &action));
 }
 
 #[test]
@@ -408,4 +584,87 @@ fn tool_state_is_not_evidence_of_typed_text() {
     let field = r.update(vec![node("textbox", "focused=true", "")], true);
     let typed = r.update(vec![node("textbox", "focused=true", "queue")], true);
     assert!(semantic_delta(&field, &typed, &edit));
+}
+
+#[test]
+fn edit_receipts_preserve_selection_position_and_neighbors() {
+    let mut registry = Registry::default();
+    let mut view = |value: &str, range| {
+        let mut v = registry.update(
+            vec![Node {
+                key: "a".into(),
+                role: "document".into(),
+                name: "".into(),
+                value: value.into(),
+                flags: "focused=true".into(),
+                point: None,
+            }],
+            false,
+        );
+        v.selection = Some(range);
+        v
+    };
+    let literal = |s: &str| Action {
+        op: "type".into(),
+        text: Some(s.into()),
+        ..Default::default()
+    };
+    let enter = Action {
+        op: "press".into(),
+        key: Some("Return".into()),
+        ..Default::default()
+    };
+    let start = view("", [0, 0]);
+    let first = view("launch review", [13, 13]);
+    assert!(!semantic_delta(
+        &start,
+        &view("launch review", [0, 0]),
+        &literal("launch review")
+    ));
+    assert!(semantic_delta(&start, &first, &literal("launch review")));
+    assert!(!semantic_delta(
+        &first,
+        &view("\r\nlaunch review", [2, 2]),
+        &enter
+    ));
+    let second = view("launch review\r\n", [15, 15]);
+    assert!(semantic_delta(&first, &second, &enter));
+    let rest = literal("friday at noon\nsouth hall");
+    assert!(!semantic_delta(
+        &second,
+        &view("\r\nfriday at noon\r\nsouth halllaunch review", [26, 26]),
+        &rest
+    ));
+    assert!(semantic_delta(
+        &second,
+        &view("launch review\r\nfriday at noon\r\nsouth hall", [41, 41]),
+        &rest
+    ));
+    let selected = view("😀 north hall", [3, 8]);
+    assert!(semantic_delta(
+        &selected,
+        &view("😀 south hall", [8, 8]),
+        &literal("south")
+    ));
+    assert!(!semantic_delta(
+        &selected,
+        &view("😀 south hall!", [8, 8]),
+        &literal("south")
+    ));
+    let save = Action {
+        op: "press".into(),
+        key: Some("Ctrl+S".into()),
+        ..Default::default()
+    };
+    let mut dirty = first.clone();
+    dirty.modified = Some(true);
+    dirty.title = "*draft".into();
+    let mut clean = dirty.clone();
+    clean.selection = Some([0, 0]);
+    assert!(!semantic_delta(&dirty, &clean, &save));
+    clean.modified = Some(false);
+    clean.title = "draft".into();
+    assert!(semantic_delta(&dirty, &clean, &save));
+    clean.nodes.get_mut(&1).unwrap().value.push('s');
+    assert!(!semantic_delta(&dirty, &clean, &save));
 }
